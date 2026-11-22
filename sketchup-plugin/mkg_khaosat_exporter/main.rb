@@ -11,6 +11,10 @@ require 'time'
 require 'net/http'
 require 'uri'
 require 'openssl'
+require_relative 'cloud_client'
+require_relative 'plan_bridge'
+require_relative 'board_bridge'
+require_relative 'bridge_dialog'
 
 module MKG
   module KhaoSatExporter
@@ -929,7 +933,12 @@ module MKG
     def reload(show_toast: false)
       @active_dialog.close rescue nil
       @active_dialog = nil
+      BridgeDialog.close_quietly if defined?(BridgeDialog)
       @export_busy = false
+      %w[cloud_client.rb plan_bridge.rb board_bridge.rb bridge_dialog.rb].each do |sub|
+        sub_path = File.join(__dir__, sub)
+        load sub_path if File.exist?(sub_path)
+      end
       base_dir = File.dirname(__dir__)
       loader_rb = File.join(base_dir, 'mkg_khaosat_exporter.rb')
       main_rb = File.join(__dir__, 'main.rb')
@@ -938,7 +947,7 @@ module MKG
       elsif File.exist?(main_rb)
         load main_rb
       end
-      ver = defined?(PLUGIN_VERSION) ? PLUGIN_VERSION : '1.1.1'
+      ver = defined?(PLUGIN_VERSION) ? PLUGIN_VERSION : '1.2.0'
       puts "[MKG Khảo Sát] Đã reload plugin v#{ver} lúc #{Time.now.strftime('%H:%M:%S')}!"
       UI.messagebox("Đã reload plugin MKG Khảo Sát v#{ver}!") if show_toast
       ver
@@ -1318,11 +1327,23 @@ module MKG
       cmd_dae = UI::Command.new('Xuất nhanh 3D COLLADA (.dae)') { quick_export_dae }
       cmd_dae.tooltip = 'Xuất nhanh 1 món sang .dae chuẩn hoá gốc toạ độ'
 
+      cmd_plan = UI::Command.new('Kết nối Mặt bằng (Web ↔ SketchUp)') { BridgeDialog.open_dialog(initial_tab: 'plan') }
+      cmd_plan.tooltip = 'Kéo mặt bằng 3D từ do.mkg.vn vào SketchUp hoặc đẩy ngược mặt bằng từ SketchUp lên Web'
+      cmd_plan.small_icon = icon_24 if File.exist?(icon_24)
+      cmd_plan.large_icon = icon_32 if File.exist?(icon_32)
+
+      cmd_board = UI::Command.new('Kho Ván & Tem QR (.SKP)') { BridgeDialog.open_dialog(initial_tab: 'board') }
+      cmd_board.tooltip = 'Đẩy tấm ván lên Kho Ván (kèm .SKP & tạo Tem QR in dán) hoặc kéo tấm ván từ Kho về SketchUp'
+      cmd_board.small_icon = icon_24 if File.exist?(icon_24)
+      cmd_board.large_icon = icon_32 if File.exist?(icon_32)
+
       cmd_help = UI::Command.new('Hướng dẫn hệ trục & Model') { show_guide_dialog }
       cmd_reload = UI::Command.new('Reload MKG Khảo Sát') { reload(show_toast: true) }
 
       menu = UI.menu('Extensions').add_submenu('MKG Khảo Sát (do.mkg.vn)')
       menu.add_item(cmd_pkg)
+      menu.add_item(cmd_plan)
+      menu.add_item(cmd_board)
       menu.add_item(cmd_dae)
       menu.add_separator
       menu.add_item(cmd_reload)
@@ -1330,17 +1351,20 @@ module MKG
 
       toolbar = UI::Toolbar.new('MKG Khảo Sát')
       toolbar.add_item(cmd_pkg)
+      toolbar.add_item(cmd_plan)
+      toolbar.add_item(cmd_board)
       toolbar.restore
 
       UI.add_context_menu_handler do |context_menu|
         model = Sketchup.active_model
         next unless model
         has_comp = model.selection.any? do |e|
-          e.valid? && (e.is_a?(Sketchup::ComponentInstance) || e.is_a?(Sketchup::Group))
+          e.valid? && (e.is_a?(Sketchup::ComponentInstance) || e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::Face))
         end
         if has_comp
           context_menu.add_separator
           context_menu.add_item('MKG Khảo Sát: Xuất thẳng món này lên Thư viện (do.mkg.vn)') { open_export_dialog }
+          context_menu.add_item('MKG Khảo Sát: Đẩy Tấm Ván vào Kho & Tạo Tem QR') { BridgeDialog.open_dialog(initial_tab: 'board') }
         end
       end
 

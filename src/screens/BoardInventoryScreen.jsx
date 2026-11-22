@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowLeft, FileDown, Grid2X2, List, PackageOpen, Plus, Search, Store } from 'lucide-react';
+import { ArrowLeft, FileDown, Grid2X2, List, PackageOpen, Plus, QrCode, Search, Store, UploadCloud } from 'lucide-react';
 import { boardArea, boardBounds, makeBoardThumb } from '../lib/boardModel';
 import { boardFileName, generateBoardDxf } from '../lib/boardDxf';
 import { downloadText } from '../lib/export';
 import { toast } from '../ui/Toast';
 import { canCutRect, fitWaste, parseSizeQuery, textMatchesBoard } from '../lib/boardSearch';
+import BoardQrLabelModal from '../plan/BoardQrLabelModal';
 
 const fmtArea = (v) => `${(Number(v || 0) / 1e6).toFixed(2)}m²`;
 const fmtPrice = (v) => Number(v || 0).toLocaleString('vi-VN') + 'đ';
@@ -27,10 +28,11 @@ function boardOf(doc, projectName) {
     };
 }
 
-export default function BoardInventoryScreen({ docs, projects, onBack, onCreateBoard, onOpenBoard, onOpenMarket }) {
+export default function BoardInventoryScreen({ docs, projects, onBack, onCreateBoard, onOpenBoard, onOpenMarket, onUpdateBoardDoc, onPushToSketchUp }) {
     const [loc, setLoc] = useState('all');
     const [q, setQ] = useState('');
     const [viewMode, setViewMode] = useState('list');
+    const [qrDoc, setQrDoc] = useState(null);
     const boards = useMemo(() => docs
         .filter(d => d.type === 'board')
         .map(d => boardOf(d, projects.find(p => p.id === d.projectId)?.name || 'Kho ván'))
@@ -142,10 +144,20 @@ export default function BoardInventoryScreen({ docs, projects, onBack, onCreateB
                                         </div>
                                         <div className="board-market-project">{item.projectName}</div>
                                         <div className="board-market-footer">
-                                            <b>{item.market?.listed ? fmtPrice(item.market.price) : 'Chưa đăng sàn'}</b>
-                                            <button className="section-action" onClick={(e) => exportDxf(e, item)}>
-                                                <FileDown size={14} /> DXF
-                                            </button>
+                                            <b>{item.market?.listed ? fmtPrice(item.market.price) : (item.board.skpR2Key ? 'Có .SKP' : 'Chưa đăng sàn')}</b>
+                                            <div style={{ display: 'flex', gap: 5 }}>
+                                                {onPushToSketchUp && (
+                                                    <button className="section-action" title="Đẩy sang SketchUp" onClick={(e) => { e.stopPropagation(); onPushToSketchUp(item.doc); }}>
+                                                        <UploadCloud size={14} /> SKP
+                                                    </button>
+                                                )}
+                                                <button className="section-action" title="Tạo & in tem QR" onClick={(e) => { e.stopPropagation(); setQrDoc(item.doc); }}>
+                                                    <QrCode size={14} /> QR
+                                                </button>
+                                                <button className="section-action" onClick={(e) => exportDxf(e, item)}>
+                                                    <FileDown size={14} /> DXF
+                                                </button>
+                                            </div>
                                         </div>
                                     </div>
                                 </div>
@@ -154,6 +166,19 @@ export default function BoardInventoryScreen({ docs, projects, onBack, onCreateB
                     </section>
                 ))}
             </div>
+            <BoardQrLabelModal
+                open={!!qrDoc}
+                onClose={() => setQrDoc(null)}
+                doc={qrDoc}
+                onQrSynced={(res) => {
+                    if (qrDoc && res?.qr_id && qrDoc.board?.qrId !== res.qr_id) {
+                        onUpdateBoardDoc?.({
+                            ...qrDoc,
+                            board: { ...qrDoc.board, qrId: res.qr_id },
+                        });
+                    }
+                }}
+            />
         </div>
     );
 }

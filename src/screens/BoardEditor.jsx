@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Stage, Layer, Line, Text, Circle, Group, Rect } from 'react-konva';
 import {
-    ArrowLeft, FileDown, Info, Maximize2, PackageOpen, PenLine, RotateCw,
+    ArrowLeft, FileDown, Info, Maximize2, PackageOpen, PenLine, QrCode, RotateCw,
     Save, Settings2, Store, UploadCloud,
 } from 'lucide-react';
+import BoardQrLabelModal from '../plan/BoardQrLabelModal';
 import PlanGrid from '../plan/PlanGrid';
 import Sheet from '../ui/Sheet';
 import NumPad from '../ui/NumPad';
@@ -105,9 +106,10 @@ const resizeOpenPathSegment = (path, idx, newLen) => {
         : p);
 };
 
-export default function BoardEditor({ doc, onChange, onBack }) {
+export default function BoardEditor({ doc, onChange, onBack, onPushToSketchUp }) {
     const docRef = useRef(doc);
     useEffect(() => { docRef.current = doc; }, [doc]);
+    const [showQrModal, setShowQrModal] = useState(false);
 
     const [mode, setMode] = useState((doc.board?.outline || []).length ? 'select' : 'free');
     const [selSeg, setSelSeg] = useState(null);
@@ -328,6 +330,7 @@ export default function BoardEditor({ doc, onChange, onBack }) {
                 {board.market?.listed && (
                     <div className="sync-chip on"><Store size={13} /> Trên sàn</div>
                 )}
+                <button className="icon-btn" onClick={() => setShowQrModal(true)} title="Mã QR & In tem nhiệt"><QrCode size={20} style={{ color: 'var(--blue)' }} /></button>
                 <button className="icon-btn" onClick={() => setShowInfo(true)}><Info size={20} /></button>
                 <button className="icon-btn" style={{ color: 'var(--red-dark)' }} onClick={() => setShowExport(true)}><FileDown size={20} /></button>
             </div>
@@ -543,8 +546,18 @@ export default function BoardEditor({ doc, onChange, onBack }) {
                     <Settings2 size={21} />
                     Thông tin
                 </button>
+                <button className="tool" onClick={() => setShowQrModal(true)}>
+                    <QrCode size={21} />
+                    Tem QR
+                </button>
+                {onPushToSketchUp && (
+                    <button className="tool" onClick={() => onPushToSketchUp(docRef.current)}>
+                        <UploadCloud size={21} />
+                        SketchUp
+                    </button>
+                )}
                 <button className={`tool ${board.market?.listed ? 'on t-measure' : ''}`} onClick={openMarketSheet}>
-                    <UploadCloud size={21} />
+                    <Store size={21} />
                     Đăng sàn
                 </button>
             </div>
@@ -604,6 +617,16 @@ export default function BoardEditor({ doc, onChange, onBack }) {
             </Sheet>
 
             <Sheet open={showExport} onClose={() => setShowExport(false)} title="Xuất ván tồn">
+                <button className="sheet-row" onClick={() => { setShowExport(false); setShowQrModal(true); }}>
+                    <QrCode size={19} style={{ color: 'var(--blue)' }} />
+                    <div style={{ flex: 1 }}>Tạo &amp; In tem QR dán tấm ván<div className="sub">Tem nhiệt 50×30 / 80×50 / 100×70mm &amp; ảnh PNG</div></div>
+                </button>
+                {onPushToSketchUp && (
+                    <button className="sheet-row" onClick={() => { setShowExport(false); onPushToSketchUp(docRef.current); }}>
+                        <UploadCloud size={19} style={{ color: 'var(--ok)' }} />
+                        <div style={{ flex: 1 }}>Đẩy sang SketchUp<div className="sub">Gửi vào hàng chờ SketchUp để xếp cắt trên tấm ván này</div></div>
+                    </button>
+                )}
                 <button className="sheet-row" onClick={exportDxf}>
                     <FileDown size={19} style={{ color: 'var(--violet)' }} />
                     <div style={{ flex: 1 }}>Xuất DXF<div className="sub">{boardFileName(board)}</div></div>
@@ -678,6 +701,16 @@ export default function BoardEditor({ doc, onChange, onBack }) {
             <NumPad cfg={numpad} onClose={() => setNumpad(null)} />
             <TextSheet cfg={textSheet} onClose={() => setTextSheet(null)} />
             <Confirm cfg={confirm} onClose={() => setConfirm(null)} />
+            <BoardQrLabelModal
+                open={showQrModal}
+                onClose={() => setShowQrModal(false)}
+                doc={doc}
+                onQrSynced={(res) => {
+                    if (res?.qr_id && docRef.current?.board?.qrId !== res.qr_id) {
+                        saveMeta({ qrId: res.qr_id });
+                    }
+                }}
+            />
         </div>
     );
 }

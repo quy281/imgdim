@@ -2908,3 +2908,55 @@ export async function downloadBackupSnapshot() {
     const filename = m?.[1] || `mkg-khaosat-backup-${new Date().toISOString().slice(0, 10)}.json.gz`;
     return { blob, filename };
 }
+
+// ===== Cầu nối Web <-> SketchUp (Mặt bằng + Kho Ván + QR) =====
+
+export async function enqueueSketchUp(targetType, itemId, projectId = '', title = '') {
+    if (!isLoggedIn()) throw new PbError('Cần đăng nhập để đẩy sang SketchUp', 401);
+    return api('sketchup/queue', {
+        method: 'POST',
+        body: JSON.stringify({
+            target_type: targetType,
+            item_id: itemId,
+            project_id: projectId,
+            title,
+        }),
+    }, 1);
+}
+
+export async function syncBoardQr(doc) {
+    if (!isLoggedIn()) throw new PbError('Cần đăng nhập để tạo mã QR trên Cloud', 401);
+    return api('board-qr/sync', {
+        method: 'POST',
+        body: JSON.stringify({
+            item_id: doc?.id,
+            project_id: doc?.projectId || '',
+            doc,
+        }),
+    }, 1);
+}
+
+export async function fetchPublicBoardQr(qrId) {
+    const res = await fetch(`${BASE}/api/board-qr/public/${encodeURIComponent(qrId)}`);
+    if (!res.ok) {
+        let msg = `Không tìm thấy tấm ván (${res.status})`;
+        try {
+            const j = await res.json();
+            if (j?.message) msg = j.message;
+        } catch { /* ignore */ }
+        throw new PbError(msg, res.status);
+    }
+    return res.json();
+}
+
+export async function updateBoardQrStatus(qrId, { market_status, location } = {}) {
+    if (!isLoggedIn()) throw new PbError('Cần đăng nhập để cập nhật kho ván', 401);
+    return api(`board-qr/${encodeURIComponent(qrId)}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ market_status, location }),
+    }, 1);
+}
+
+export function boardQrFileUrl(qrId, fmt = 'skp') {
+    return `${BASE}/api/board-qr/public/${encodeURIComponent(qrId)}/file?fmt=${encodeURIComponent(fmt)}`;
+}

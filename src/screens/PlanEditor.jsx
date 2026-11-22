@@ -62,7 +62,7 @@ const MODES = [
     { id: 'note', icon: MessageSquareText, label: 'Ghi chú' },
 ];
 
-export default function PlanEditor({ doc, projectName = '', onChange, onBack, onOpenCatalogAdmin }) {
+export default function PlanEditor({ doc, projectName = '', onChange, onBack, onOpenCatalogAdmin, onPushToSketchUp }) {
     const docRef = useRef(doc);
     useEffect(() => { docRef.current = doc; }, [doc]);
     const [, setCatTick] = useState(0);
@@ -1562,6 +1562,15 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
 
             {/* Export */}
             <Sheet open={showExport} onClose={() => setShowExport(false)} title="Xuất mặt bằng & Phối cảnh">
+                {onPushToSketchUp && (
+                    <button className="sheet-row" onClick={() => { setShowExport(false); onPushToSketchUp(docRef.current); }}>
+                        <Box size={19} style={{ color: 'var(--blue)' }} />
+                        <div style={{ flex: 1 }}>
+                            Đẩy thẳng mặt bằng sang SketchUp (3D)
+                            <div className="sub">Gửi tường, cửa, cột, sàn &amp; đồ nội thất sang SketchUp để thiết kế</div>
+                        </div>
+                    </button>
+                )}
                 {has3DContent && (
                     <button className="sheet-row" onClick={() => { setShowExport(false); setShowLayoutModal(true); }}>
                         <FileSpreadsheet size={19} style={{ color: 'var(--red)' }} />

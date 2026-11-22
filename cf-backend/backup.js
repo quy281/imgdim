@@ -24,6 +24,8 @@ const BACKUP_TABLES = [
     'experience_posts',
     'backup_media_manifest',
     'media_blobs',
+    'sketchup_queue',
+    'board_qr',
 ];
 
 export async function dumpDatabaseSnapshot(db) {

@@ -1,4 +1,4 @@
-import { genId, dist, polygonCentroid } from './geometry';
+import { genId, dist, polygonCentroid } from './geometry.js';
 
 export const BOARD_DEFAULT_W = 1220;
 export const BOARD_DEFAULT_H = 2440;

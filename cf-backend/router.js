@@ -20,6 +20,7 @@ import {
 } from './storage.js';
 import { ensureD1Schema, inspectCollectionsMeta } from './schema.js';
 import { dumpDatabaseSnapshot, gzipString, runCloudBackup, getBackupStatus } from './backup.js';
+import { handleSketchUpBridge, handleBoardQrEndpoints } from './skpBridge.js';
 
 function jsonRes(body, status = 200, extraHeaders = {}) {
     return new Response(JSON.stringify(body), {
@@ -1339,16 +1340,25 @@ export async function handleApiRequest(request, env) {
         // Cac endpoint cho phep khach vãng lai (auth-with-password, public share GET, signup POST) khong bi chan boi token cu
         const isPublicAuthRoute = subPath.includes('/auth-with-password')
             || (request.method === 'POST' && subPath === '/collections/signup_requests/records')
-            || (request.method === 'GET' && /^\/collections\/shares\/records\/[^/]+$/.test(subPath));
+            || (request.method === 'GET' && /^\/collections\/shares\/records\/[^/]+$/.test(subPath))
+            || (request.method === 'GET' && subPath.startsWith('/board-qr/public/'));
         if (invalid && !isPublicAuthRoute && !subPath.startsWith('/files/')) {
             return errRes('Invalid or expired token', 401);
         }
+
+        const bridgeHelpers = { genId15, nowIso, jsonRes, errRes, isStaff, isAdmin, canAccessSurveyRow };
 
         if (subPath === '/backup/status' || subPath === '/backup/run' || subPath === '/backup/download') {
             return await handleBackupEndpoints(request, env, auth, subPath);
         }
         if (subPath === '/catalog/sketchup-import') {
             return await handleSketchUpDirectImport(request, env, auth);
+        }
+        if (subPath.startsWith('/sketchup/')) {
+            return await handleSketchUpBridge(request, env, auth, subPath, url, bridgeHelpers);
+        }
+        if (subPath.startsWith('/board-qr/')) {
+            return await handleBoardQrEndpoints(request, env, auth, subPath, url, bridgeHelpers);
         }
         if (subPath.startsWith('/files/')) {
             return await handleFiles(request, env, auth, subPath, url);

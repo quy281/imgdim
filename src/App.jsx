@@ -16,6 +16,7 @@ import ShareSheet from './ui/ShareSheet';
 import TeamAdminSheet from './ui/TeamAdminSheet';
 import CustomerInboxSheet from './ui/CustomerInboxSheet';
 import ShareViewer from './screens/ShareViewer';
+import BoardQrViewer from './screens/BoardQrViewer';
 import { ToastHost, toast } from './ui/Toast';
 import * as db from './lib/db';
 import * as pb from './lib/pb';
@@ -50,6 +51,10 @@ function readShareParam() {
 }
 
 const customerPortalRequested = () => new URLSearchParams(window.location.search).get('customer') === '1';
+const readQrParam = () => {
+    const q = new URLSearchParams(window.location.search).get('qr');
+    return q ? q.trim() : '';
+};
 const backendRequested = () => {
     const sp = new URLSearchParams(window.location.search);
     if (sp.get('backend') === '1') return true;
@@ -104,6 +109,7 @@ export default function App() {
     const [shareFor, setShareFor] = useState(null); // project object
     const [account, setAccount] = useState(() => pb.me());
     const share = useRef(readShareParam()).current;
+    const [qrViewId, setQrViewId] = useState(() => readQrParam());
     const customerPortal = useRef(customerPortalRequested()).current;
 
     const projectsRef = useRef([]);
@@ -186,7 +192,7 @@ export default function App() {
 
     // ===== Boot =====
     useEffect(() => {
-        if (share) return; // chế độ xem link chia sẻ: không chạm dữ liệu local
+        if (share || qrViewId) return; // chế độ xem link chia sẻ / tem QR: không chạm dữ liệu local
         initCatalogStore().catch(() => {});
         (async () => {
             try {
@@ -465,8 +471,13 @@ export default function App() {
                 // await, login có thể chuyển store trong lúc save còn treo và lỗi ghi bị
                 // nuốt, khiến UI có dữ liệu nhưng lần mở sau không còn.
                 await db.putDoc(toSave);
-                if (toSave.type === 'board') refreshBoardMarketCount();
-                else refreshProjectStats();
+                if (toSave.type === 'board') {
+                    refreshBoardMarketCount();
+                    setBoardMarketDocs(prev => {
+                        const idx = prev.findIndex(x => x.id === toSave.id);
+                        return idx >= 0 ? prev.map(x => x.id === toSave.id ? toSave : x) : [toSave, ...prev];
+                    });
+                } else refreshProjectStats();
                 setDocs(prev => prev.map(d => d.id === toSave.id ? toSave : d));
                 markDirty('doc', toSave);
                 if (syncBusyRef.current) syncAgain.current = true;
@@ -852,7 +863,50 @@ export default function App() {
         toast('Đã đăng xuất');
     };
 
+    const pushTargetToSketchUp = async (targetType, targetDoc) => {
+        if (!targetDoc?.id) return;
+        if (!pb.isLoggedIn() || pb.isCustomer()) {
+            toast('Cần đăng nhập tài khoản nhân viên MKG để đẩy sang SketchUp', 'err');
+            return;
+        }
+        try {
+            if (saveTimers.current.has(targetDoc.id)) {
+                clearTimeout(saveTimers.current.get(targetDoc.id));
+                saveTimers.current.delete(targetDoc.id);
+            }
+            const stamped = { ...targetDoc, updatedAt: pb.now() };
+            await db.putDoc(stamped);
+            await db.markPending(stamped.id, 'doc');
+            await syncAll(true);
+            await pb.enqueueSketchUp(targetType, stamped.id, stamped.projectId || '', stamped.name || stamped.board?.code || '');
+            toast(
+                targetType === 'plan'
+                    ? 'Đã đẩy mặt bằng lên hàng chờ — sang SketchUp bấm Nhận từ Cloud để dựng 3D!'
+                    : 'Đã đẩy tấm ván lên hàng chờ SketchUp!',
+                'ok'
+            );
+        } catch (err) {
+            toast('Chưa đẩy được sang SketchUp: ' + (err.message || 'Lỗi mạng'), 'err');
+        }
+    };
+
     // ===== Render =====
+    if (qrViewId) {
+        return (
+            <div className="app">
+                <BoardQrViewer
+                    qrId={qrViewId}
+                    onBackToApp={() => {
+                        const cleanSearch = window.location.search.replace(/([?&])qr=[^&]*(&?)/, (_, p1, p2) => (p2 ? p1 : '')).replace(/[?&]$/, '');
+                        history.replaceState({ screen: 'projects' }, '', window.location.pathname + cleanSearch);
+                        setQrViewId('');
+                    }}
+                />
+                <ToastHost />
+            </div>
+        );
+    }
+
     if (share) {
         return (
             <div className="app">
@@ -911,9 +965,9 @@ export default function App() {
     let screen;
     if ((route.screen === 'plan' || route.screen === 'photo' || route.screen === 'board' || route.screen === 'cutout') && currentDoc) {
         screen = route.screen === 'plan'
-            ? <PlanEditor key={currentDoc.id} doc={currentDoc} projectName={currentProject?.name || ''} onChange={updateDoc} onBack={goBack} onOpenCatalogAdmin={() => navigate({ screen: 'catalog-admin' })} />
+            ? <PlanEditor key={currentDoc.id} doc={currentDoc} projectName={currentProject?.name || ''} onChange={updateDoc} onBack={goBack} onOpenCatalogAdmin={() => navigate({ screen: 'catalog-admin' })} onPushToSketchUp={(d) => pushTargetToSketchUp('plan', d)} />
             : route.screen === 'board'
-                ? <BoardEditor key={currentDoc.id} doc={currentDoc} onChange={updateDoc} onBack={goBack} />
+                ? <BoardEditor key={currentDoc.id} doc={currentDoc} onChange={updateDoc} onBack={goBack} onPushToSketchUp={(d) => pushTargetToSketchUp('board', d)} />
                 : route.screen === 'cutout'
                     ? <CutoutEditor key={currentDoc.id} doc={currentDoc} projectName={currentProject?.name || ''} onChange={updateDoc} onBack={goBack} />
                     : <PhotoEditor key={currentDoc.projectId || 'photo-album'} doc={currentDoc} photos={projectPhotos} onSwitchPhoto={switchPhotoDoc} onChange={updateDoc} onBack={goBack} />;
@@ -944,6 +998,8 @@ export default function App() {
                 onCreateBoard={createInventoryBoardDoc}
                 onOpenBoard={openMarketBoard}
                 onOpenMarket={openBoardMarket}
+                onUpdateBoardDoc={updateDoc}
+                onPushToSketchUp={(d) => pushTargetToSketchUp('board', d)}
             />
         );
     } else if (route.screen === 'board-market') {
