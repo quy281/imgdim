@@ -28,6 +28,7 @@ module MKG
         selected_boards = BoardBridge.inspect_selected_boards(model).map do |b|
           b.reject { |k, _| k == 'entity' }
         end
+        @last_sel_sig = BoardBridge.selection_signature(model)
         plan_grp = PlanBridge.find_target_plan_group(model)
         detected_plan = plan_grp ? {
           'item_id' => plan_grp.get_attribute(PlanBridge::ATTR_DICT, 'plan_item_id').to_s,
@@ -36,7 +37,7 @@ module MKG
         } : nil
 
         bootstrap = {
-          'version' => defined?(PLUGIN_VERSION) ? PLUGIN_VERSION : '1.2.0',
+          'version' => defined?(PLUGIN_VERSION) ? PLUGIN_VERSION : '1.2.1',
           'tab' => initial_tab,
           'auth' => {
             'api_base' => CloudClient.read_pref('api_base', CloudClient::DEFAULT_API_BASE),
@@ -48,49 +49,62 @@ module MKG
           'detected_plan' => detected_plan
         }
 
-        dlg = UI::HtmlDialog.new(
+        dlg = CloudClient.create_html_dialog(
           dialog_title: "MKG Khảo Sát v#{bootstrap['version']} — Cầu nối Mặt bằng & Kho Ván QR",
           preferences_key: 'com.mkg.khaosat.bridge',
           scrollable: true,
           resizable: true,
-          width: 860,
-          height: 680,
-          min_width: 640,
-          min_height: 520
+          width: 900,
+          height: 700,
+          min_width: 660,
+          min_height: 540
         )
         @bridge_dlg = dlg
         dlg.set_on_closed { @bridge_dlg = nil } if dlg.respond_to?(:set_on_closed)
 
         emit_js = lambda do |fn_name, obj|
+          return unless @bridge_dlg == dlg
           payload_json = JSON.generate(obj).gsub('</', '<\/')
           dlg.execute_script("window.#{fn_name} && window.#{fn_name}(#{payload_json});")
+        end
+
+        emit_error = lambda do |err, action_id = nil|
+          CloudClient.write_pref('auth_token', '') if err.respond_to?(:instance_variable_get) && err.instance_variable_get(:@mkg_clear_token)
+          msg = (err.respond_to?(:message) ? err.message : err).to_s.encode('UTF-8', invalid: :replace, undef: :replace, replace: '?')
+          emit_js.call('__mkgBridgeError', { 'message' => msg, 'action_id' => action_id })
         end
 
         dlg.add_action_callback('loadBridge') do |_ctx, json_str|
           begin
             args = JSON.parse(json_str.to_s)
-            res = CloudClient.request_authed_json(
-              'GET', 'sketchup/bridge', nil,
-              api_base_arg: args['api_base'],
-              identity: args['identity'],
-              secret: args['secret']
-            )
-            emit_js.call('__mkgBridgeData', {
-              'ok' => true,
-              'auth_name' => CloudClient.read_pref('auth_name', ''),
-              'auth_identity' => CloudClient.read_pref('auth_identity', ''),
-              'api_base' => res[:base_url],
-              'bridge' => res[:data]
-            })
+            ctx = CloudClient.capture_auth_ctx(args['api_base'], args['identity'], args['secret'])
+            CloudClient.run_async(-> {
+              CloudClient.request_authed_json_ctx(ctx, 'GET', 'sketchup/bridge', nil)
+            }) do |ok, out|
+              if ok
+                CloudClient.apply_auth_ctx(out)
+                emit_js.call('__mkgBridgeData', {
+                  'ok' => true,
+                  'auth_name' => out[:auth_name],
+                  'auth_identity' => out[:auth_identity],
+                  'api_base' => out[:base_url],
+                  'bridge' => out[:data]
+                })
+              else
+                emit_error.call(out, 'loadBridge')
+              end
+            end
           rescue StandardError => e
-            msg = e.message.to_s.encode('UTF-8', invalid: :replace, undef: :replace, replace: '?')
-            emit_js.call('__mkgBridgeError', { 'message' => msg })
+            emit_error.call(e, 'loadBridge')
           end
         end
 
-        dlg.add_action_callback('refreshSelection') do |_ctx|
+        dlg.add_action_callback('refreshSelection') do |_ctx, force_flag|
           m = Sketchup.active_model
           next unless m
+          sig = BoardBridge.selection_signature(m)
+          next if force_flag.to_s != '1' && sig == @last_sel_sig
+          @last_sel_sig = sig
           boards = BoardBridge.inspect_selected_boards(m).map { |b| b.reject { |k, _| k == 'entity' } }
           pg = PlanBridge.find_target_plan_group(m)
           det_plan = pg ? {
@@ -101,30 +115,60 @@ module MKG
           emit_js.call('__mkgSelectionUpdated', { 'selected_boards' => boards, 'detected_plan' => det_plan })
         end
 
+        dlg.add_action_callback('fetchBoardQr') do |_ctx, qr_id_str|
+          begin
+            qr_id = qr_id_str.to_s.strip
+            next if qr_id.empty?
+            base_url = CloudClient.normalize_api_base(CloudClient.read_pref('api_base', CloudClient::DEFAULT_API_BASE))
+            CloudClient.run_async(-> {
+              CloudClient.http_json('GET', "#{base_url}/api/board-qr/public/#{URI.encode_www_form_component(qr_id)}", nil, nil)
+            }) do |ok, res|
+              if ok && res[:code] == 200 && res[:data]['qr_svg'].to_s != ''
+                emit_js.call('__mkgQrSvgLoaded', { 'qr_id' => qr_id, 'qr_svg' => res[:data]['qr_svg'] })
+              end
+            end
+          rescue StandardError
+            nil
+          end
+        end
+
         dlg.add_action_callback('pullPlan') do |_ctx, json_str|
           begin
             args = JSON.parse(json_str.to_s)
             m = Sketchup.active_model
             raise 'Không có model SketchUp nào đang mở.' unless m
-            res = CloudClient.request_authed_json(
-              'GET', "sketchup/plans/#{URI.encode_www_form_component(args['item_id'].to_s)}", nil,
-              api_base_arg: args['api_base']
-            )
-            info = PlanBridge.build_plan_from_cloud(m, res[:data])
-            if args['queue_id'].to_s != ''
-              CloudClient.request_authed_json(
-                'POST', "sketchup/queue/#{URI.encode_www_form_component(args['queue_id'].to_s)}/ack", {},
-                api_base_arg: args['api_base']
-              ) rescue nil
+            ctx = CloudClient.capture_auth_ctx(args['api_base'])
+            item_id = args['item_id'].to_s
+            queue_id = args['queue_id'].to_s
+            CloudClient.run_async(-> {
+              res = CloudClient.request_authed_json_ctx(
+                ctx, 'GET', "sketchup/plans/#{URI.encode_www_form_component(item_id)}", nil
+              )
+              if queue_id != ''
+                CloudClient.request_authed_json_ctx(
+                  ctx, 'POST', "sketchup/queue/#{URI.encode_www_form_component(queue_id)}/ack", {}
+                ) rescue nil
+              end
+              res
+            }) do |ok, out|
+              if ok
+                CloudClient.apply_auth_ctx(out)
+                active_m = Sketchup.active_model
+                if active_m
+                  info = PlanBridge.build_plan_from_cloud(active_m, out[:data])
+                  emit_js.call('__mkgActionDone', {
+                    'ok' => true,
+                    'reload' => true,
+                    'action_id' => 'pullPlan',
+                    'message' => "Đã dựng mặt bằng 3D '#{info[:name]}' (#{info[:walls]} tường, #{info[:rooms]} phòng, #{info[:furniture]} đồ nội thất)!"
+                  })
+                end
+              else
+                emit_error.call(out, 'pullPlan')
+              end
             end
-            emit_js.call('__mkgActionDone', {
-              'ok' => true,
-              'reload' => true,
-              'message' => "Đã dựng mặt bằng 3D '#{info[:name]}' (#{info[:walls]} tường, #{info[:rooms]} phòng, #{info[:furniture]} đồ nội thất)!"
-            })
           rescue StandardError => e
-            msg = e.message.to_s.encode('UTF-8', invalid: :replace, undef: :replace, replace: '?')
-            emit_js.call('__mkgBridgeError', { 'message' => msg })
+            emit_error.call(e, 'pullPlan')
           end
         end
 
@@ -133,25 +177,32 @@ module MKG
             args = JSON.parse(json_str.to_s)
             m = Sketchup.active_model
             raise 'Không có model SketchUp nào đang mở.' unless m
+            ctx = CloudClient.capture_auth_ctx(args['api_base'])
             body = PlanBridge.extract_plan_to_cloud(m, override_name: args['name'])
-            res = CloudClient.request_authed_json(
-              'POST', 'sketchup/plans', body,
-              api_base_arg: args['api_base']
-            )
-            pg = PlanBridge.find_target_plan_group(m)
-            if pg && res[:data]['item_id']
-              pg.set_attribute(PlanBridge::ATTR_DICT, 'plan_item_id', res[:data]['item_id'].to_s)
-              pg.set_attribute(PlanBridge::ATTR_DICT, 'project_id', res[:data]['project_id'].to_s)
-              pg.set_attribute(PlanBridge::ATTR_DICT, 'plan_name', res[:data]['name'].to_s)
+            CloudClient.run_async(-> {
+              CloudClient.request_authed_json_ctx(ctx, 'POST', 'sketchup/plans', body)
+            }) do |ok, out|
+              if ok
+                CloudClient.apply_auth_ctx(out)
+                active_m = Sketchup.active_model
+                pg = active_m ? PlanBridge.find_target_plan_group(active_m) : nil
+                if pg && out[:data]['item_id']
+                  pg.set_attribute(PlanBridge::ATTR_DICT, 'plan_item_id', out[:data]['item_id'].to_s)
+                  pg.set_attribute(PlanBridge::ATTR_DICT, 'project_id', out[:data]['project_id'].to_s)
+                  pg.set_attribute(PlanBridge::ATTR_DICT, 'plan_name', out[:data]['name'].to_s)
+                end
+                emit_js.call('__mkgActionDone', {
+                  'ok' => true,
+                  'reload' => true,
+                  'action_id' => 'pushPlan',
+                  'message' => "Đã đẩy mặt bằng '#{out[:data]['name']}' (#{body['plan']['walls'].length} tường) lên do.mkg.vn!"
+                })
+              else
+                emit_error.call(out, 'pushPlan')
+              end
             end
-            emit_js.call('__mkgActionDone', {
-              'ok' => true,
-              'reload' => true,
-              'message' => "Đã đẩy mặt bằng '#{res[:data]['name']}' (#{body['plan']['walls'].length} tường) lên do.mkg.vn!"
-            })
           rescue StandardError => e
-            msg = e.message.to_s.encode('UTF-8', invalid: :replace, undef: :replace, replace: '?')
-            emit_js.call('__mkgBridgeError', { 'message' => msg })
+            emit_error.call(e, 'pushPlan')
           end
         end
 
@@ -160,6 +211,7 @@ module MKG
             args = JSON.parse(json_str.to_s)
             m = Sketchup.active_model
             raise 'Không có model SketchUp nào đang mở.' unless m
+            ctx = CloudClient.capture_auth_ctx(args['api_base'])
             live_boards = BoardBridge.inspect_selected_boards(m)
             raise 'Hãy chọn ít nhất 1 Group / Component tấm ván trong SketchUp.' if live_boards.empty?
 
@@ -172,18 +224,22 @@ module MKG
               ent = lb['entity']
               entity_by_idx[payload_items.length] = ent
               skp_b64 = args['include_skp'] == false ? '' : BoardBridge.export_entity_skp_base64(m, ent)
+              code_val = ui['code'].to_s.strip
+              code_val = lb['code'].to_s.strip if code_val.empty?
+              loc_val = (ui['location'] || lb['location'] || 'A1').to_s.strip
+              loc_val = 'A1' if loc_val.empty?
               item = {
-                'code' => ui['code'].to_s.strip,
+                'code' => code_val,
                 'material' => (ui['material'] || lb['material']).to_s,
                 'thickness' => (ui['thickness'] || lb['thickness']).to_i,
                 'color' => (ui['color'] || lb['color']).to_s,
-                'location' => (ui['location'] || lb['location'] || 'A1').to_s,
+                'location' => loc_val,
                 'grain' => (ui['grain'] || lb['grain'] || 'long').to_s,
                 'width_mm' => lb['width_mm'],
                 'height_mm' => lb['height_mm'],
                 'outline' => lb['outline'],
                 'skpBase64' => skp_b64,
-                'skpFileName' => "#{(ui['code'].to_s.strip.empty? ? lb['label'] : ui['code'])}.skp"
+                'skpFileName' => "#{(code_val.empty? ? lb['label'] : code_val)}.skp"
               }
               item['item_id'] = lb['doc_id'] unless lb['doc_id'].to_s.empty?
               item['qr_id'] = lb['qr_id'] unless lb['qr_id'].to_s.empty?
@@ -191,26 +247,32 @@ module MKG
             end
             raise 'Chưa có tấm ván nào được tích chọn.' if payload_items.empty?
 
-            res = CloudClient.request_authed_json(
-              'POST', 'sketchup/boards', { 'items' => payload_items },
-              api_base_arg: args['api_base']
-            )
-            saved_items = res[:data]['items'] || []
-            saved_items.each_with_index do |saved, idx|
-              ent = entity_by_idx[idx]
-              next unless ent && ent.valid?
-              BoardBridge.stamp_board_attrs(
-                ent,
-                doc_id: saved['doc_id'] || saved['item_id'],
-                qr_id: saved['qr_id'],
-                code: saved['code'],
-                location: saved['location']
-              )
+            CloudClient.run_async(-> {
+              CloudClient.request_authed_json_ctx(ctx, 'POST', 'sketchup/boards', { 'items' => payload_items })
+            }) do |ok, out|
+              if ok
+                CloudClient.apply_auth_ctx(out)
+                saved_items = out[:data]['items'] || []
+                saved_items.each_with_index do |saved, idx|
+                  ent = entity_by_idx[idx]
+                  next unless ent && ent.valid?
+                  BoardBridge.stamp_board_attrs(
+                    ent,
+                    doc_id: saved['doc_id'] || saved['item_id'],
+                    qr_id: saved['qr_id'],
+                    code: saved['code'],
+                    location: saved['location']
+                  )
+                end
+                active_m = Sketchup.active_model
+                @last_sel_sig = BoardBridge.selection_signature(active_m) if active_m
+                emit_js.call('__mkgBoardsPushed', { 'ok' => true, 'items' => saved_items, 'action_id' => 'pushBoards' })
+              else
+                emit_error.call(out, 'pushBoards')
+              end
             end
-            emit_js.call('__mkgBoardsPushed', { 'ok' => true, 'items' => saved_items })
           rescue StandardError => e
-            msg = e.message.to_s.encode('UTF-8', invalid: :replace, undef: :replace, replace: '?')
-            emit_js.call('__mkgBridgeError', { 'message' => msg })
+            emit_error.call(e, 'pushBoards')
           end
         end
 
@@ -219,31 +281,45 @@ module MKG
             args = JSON.parse(json_str.to_s)
             m = Sketchup.active_model
             raise 'Không có model SketchUp nào đang mở.' unless m
-            res = CloudClient.request_authed_json(
-              'GET', "sketchup/boards/#{URI.encode_www_form_component(args['item_id'].to_s)}", nil,
-              api_base_arg: args['api_base']
-            )
-            bdata = res[:data]
-            skp_bytes = nil
-            if bdata['has_skp'] && bdata['skp_download_path'].to_s != ''
-              skp_url = "#{res[:base_url]}#{bdata['skp_download_path']}"
-              skp_bytes = CloudClient.http_get_binary(skp_url, res[:token]) rescue nil
+            ctx = CloudClient.capture_auth_ctx(args['api_base'])
+            item_id = args['item_id'].to_s
+            queue_id = args['queue_id'].to_s
+            CloudClient.run_async(-> {
+              res = CloudClient.request_authed_json_ctx(
+                ctx, 'GET', "sketchup/boards/#{URI.encode_www_form_component(item_id)}", nil
+              )
+              bdata = res[:data]
+              skp_bytes = nil
+              if bdata['has_skp'] && bdata['skp_download_path'].to_s != ''
+                skp_url = "#{res[:base_url]}#{bdata['skp_download_path']}"
+                skp_bytes = CloudClient.http_get_binary(skp_url, res[:token]) rescue nil
+              end
+              if queue_id != ''
+                CloudClient.request_authed_json_ctx(
+                  ctx, 'POST', "sketchup/queue/#{URI.encode_www_form_component(queue_id)}/ack", {}
+                ) rescue nil
+              end
+              { res: res, bdata: bdata, skp_bytes: skp_bytes }
+            }) do |ok, out|
+              if ok
+                CloudClient.apply_auth_ctx(out[:res])
+                active_m = Sketchup.active_model
+                if active_m
+                  bdata = out[:bdata]
+                  BoardBridge.pull_board_into_sketchup(active_m, bdata, out[:skp_bytes])
+                  emit_js.call('__mkgActionDone', {
+                    'ok' => true,
+                    'reload' => !queue_id.empty?,
+                    'action_id' => 'pullBoard',
+                    'message' => "Đã đặt tấm ván '#{bdata['code']}' (Kho #{bdata['location']}) vào SketchUp (giữ sẵn QR #{bdata['qr_id']})!"
+                  })
+                end
+              else
+                emit_error.call(out, 'pullBoard')
+              end
             end
-            BoardBridge.pull_board_into_sketchup(m, bdata, skp_bytes)
-            if args['queue_id'].to_s != ''
-              CloudClient.request_authed_json(
-                'POST', "sketchup/queue/#{URI.encode_www_form_component(args['queue_id'].to_s)}/ack", {},
-                api_base_arg: args['api_base']
-              ) rescue nil
-            end
-            emit_js.call('__mkgActionDone', {
-              'ok' => true,
-              'reload' => true,
-              'message' => "Đã đặt tấm ván '#{bdata['code']}' (Kho #{bdata['location']}) vào SketchUp (giữ sẵn QR #{bdata['qr_id']})!"
-            })
           rescue StandardError => e
-            msg = e.message.to_s.encode('UTF-8', invalid: :replace, undef: :replace, replace: '?')
-            emit_js.call('__mkgBridgeError', { 'message' => msg })
+            emit_error.call(e, 'pullBoard')
           end
         end
 
@@ -293,23 +369,30 @@ module MKG
             .msg { padding: 8px 10px; border-radius: 8px; margin-bottom: 8px; font-size: 12px; font-weight: 600; display: none; }
             .msg.err { display: block; background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; }
             .msg.success { display: block; background: #ecfdf5; border: 1px solid #a7f3d0; color: #047857; }
-            .tbl-wrap { max-height: 210px; overflow: auto; border: 1px solid #e2e8f0; border-radius: 8px; }
+            html { scroll-behavior: smooth; }
+            .tbl-wrap { max-height: 220px; overflow: auto; -webkit-overflow-scrolling: touch; border: 1px solid #e2e8f0; border-radius: 8px; }
             table { width: 100%; border-collapse: collapse; }
-            th, td { padding: 6px 8px; border-bottom: 1px solid #f1f5f9; text-align: left; font-size: 12px; }
-            th { background: #f1f5f9; font-weight: 700; position: sticky; top: 0; }
+            th, td { padding: 6px 8px; border-bottom: 1px solid #f1f5f9; text-align: left; font-size: 12px; vertical-align: middle; }
+            th { background: #f1f5f9; font-weight: 700; position: sticky; top: 0; z-index: 2; }
+            button { transition: opacity 0.14s ease, transform 0.08s ease; }
+            button:active:not(:disabled) { transform: scale(0.98); }
+            button.is-busy { opacity: 0.72; cursor: wait; }
             .row-actions { display: flex; gap: 5px; justify-content: flex-end; }
-            .sec-title { font-weight: 800; font-size: 13px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+            .sec-title { font-weight: 800; font-size: 13px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+            .loc-toolbar { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; color: #334155; }
             .qr-stage { background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 10px; padding: 10px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
             .sticker { width: 320px; background: #fff; border: 1.5px solid #0f172a; padding: 8px; display: flex; gap: 8px; align-items: stretch; }
-            .sticker-qr { width: 92px; flex-shrink: 0; display: flex; flex-direction: column; align-items: center; }
+            .sticker-qr { width: 92px; flex-shrink: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
             .sticker-qr svg { width: 90px; height: 90px; display: block; }
             .sticker-info { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: space-between; }
+            .sticker-loc-tag { background: #0f172a; color: #fff; border-radius: 3px; padding: 2px 6px; font-weight: 900; font-size: 10.5px; white-space: nowrap; letter-spacing: 0.2px; }
             #printArea { display: none; }
             @media print {
               body { margin: 0 !important; padding: 0 !important; background: #fff !important; }
               #hubRoot { display: none !important; }
               #printArea { display: block !important; width: 100vw; height: 100vh; }
               #printArea .sticker { width: 100% !important; height: 100% !important; border-width: 0.25mm !important; padding: 2mm !important; }
+              .sticker-loc-tag { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
             }
           </style>
           </head>
@@ -320,8 +403,8 @@ module MKG
                 <h2>MKG Khảo Sát v#{bootstrap['version']} — Kết nối Mặt bằng &amp; Kho Ván QR</h2>
               </div>
               <div style="display:flex;gap:6px;align-items:center">
-                <button type="button" onclick="sketchup.refreshSelection()">Quét lại lựa chọn</button>
-                <button type="button" onclick="loadBridge()">Làm mới Cloud</button>
+                <button type="button" id="btnRefreshSel" onclick="sketchup.refreshSelection('1')">Quét lại lựa chọn</button>
+                <button type="button" id="btnLoadBridge" onclick="loadBridge()">Làm mới Cloud</button>
               </div>
             </div>
 
@@ -332,9 +415,9 @@ module MKG
               </div>
               <div id="authForm" class="auth-row">
                 <div class="field"><label>Tài khoản do.mkg.vn</label><input id="ident" placeholder="Email hoặc username" /></div>
-                <div class="field"><label>PIN (4-8 số) / Mật khẩu</label><input id="secret" type="password" placeholder="Nhập PIN" /></div>
+                <div class="field"><label>PIN (4-8 số) / Mật khẩu</label><input id="secret" type="password" placeholder="Nhập PIN" onkeydown="if(event.key==='Enter') loadBridge()" /></div>
                 <div class="field"><label>Cloud URL</label><input id="apiBase" value="https://do.mkg.vn" /></div>
-                <button type="button" class="primary" onclick="loadBridge()">Kết nối</button>
+                <button type="button" class="primary" id="btnLoginBridge" onclick="loadBridge()">Kết nối</button>
               </div>
             </div>
 
@@ -354,7 +437,7 @@ module MKG
                 </div>
                 <div style="display:flex;gap:8px;align-items:center">
                   <input id="pushPlanName" placeholder="Tên mặt bằng trên Web (để trống giữ nguyên tên gốc)" style="flex:1" />
-                  <button type="button" class="primary" onclick="doPushPlan()">Đẩy Mặt bằng lên Web</button>
+                  <button type="button" class="primary" id="btnPushPlan" onclick="doPushPlan()">Đẩy Mặt bằng lên Web</button>
                 </div>
               </div>
 
@@ -382,17 +465,25 @@ module MKG
               <div class="card">
                 <div class="sec-title">
                   <span>Tấm ván đang chọn trong SketchUp → Push vào Kho &amp; Tạo QR (.SKP)</span>
-                  <label style="font-size:11.5px;font-weight:600;display:flex;align-items:center;gap:4px">
-                    <input type="checkbox" id="chkIncSkp" checked style="width:auto" /> Kèm file .SKP gốc lên Cloud
-                  </label>
+                  <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+                    <span class="loc-toolbar">
+                      <span>Kho mặc định list:</span>
+                      <select id="batchLocSel" onchange="onBatchLocChange(this.value)" style="width:100px"></select>
+                      <input id="batchLocCustom" placeholder="VD: D1" style="display:none;width:82px" onkeydown="if(event.key==='Enter') applyBatchCustomLoc()" onblur="applyBatchCustomLoc()" />
+                    </span>
+                    <label style="font-size:11.5px;font-weight:600;display:flex;align-items:center;gap:4px">
+                      <input type="checkbox" id="chkIncSkp" checked style="width:auto" /> Kèm file .SKP gốc lên Cloud
+                    </label>
+                  </div>
                 </div>
-                <div class="tbl-wrap" style="max-height:150px;margin-bottom:8px">
+                <div class="tbl-wrap" style="max-height:175px;margin-bottom:8px">
                   <table>
-                    <thead><tr><th><input type="checkbox" id="chkAllBoards" checked onchange="toggleAllBoards(this.checked)" /></th><th>Mã ván / Tên</th><th>Kho</th><th>Vật liệu</th><th>Dày</th><th>Màu</th><th>W × H</th></tr></thead>
+                    <thead><tr><th><input type="checkbox" id="chkAllBoards" checked onchange="toggleAllBoards(this.checked)" /></th><th>Mã ván / Tên</th><th>Kho</th><th>Vật liệu</th><th>Dày (mm)</th><th>Màu</th><th>W × H</th></tr></thead>
                     <tbody id="selBoardsBody"></tbody>
                   </table>
                 </div>
-                <div style="display:flex;justify-content:flex-end;gap:8px">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <span style="font-size:11.5px;color:#475569">Chọn sẵn vị trí kho (mặc định <b>A1</b>) trước khi đẩy — tem QR sẽ in rõ vị trí để nhân viên cất/lấy đúng kệ.</span>
                   <button type="button" class="ok" id="btnPushBoards" onclick="doPushBoards()">Đẩy vào Kho &amp; Tạo Tem QR</button>
                 </div>
               </div>
@@ -437,17 +528,109 @@ module MKG
 
           <script>
             const BOOT = #{json_bootstrap};
+            const PRESET_LOCS = ['A1','A2','A3','A4','A5','A6','B1','B2','B3','B4','C1','C2','C3','KHO-CHINH','KHO-DU'];
             let connected = !!(BOOT.auth && BOOT.auth.connected);
             let activeTab = BOOT.tab === 'board' ? 'board' : 'plan';
             let bridge = { queue: [], plans: [], boards: [] };
-            let selBoards = (BOOT.selected_boards || []).map(b => ({ ...b, enabled: true }));
+            let batchLoc = 'A1';
+            let editingLocIdx = -1;
+            let selBoards = (BOOT.selected_boards || []).map(b => ({ ...b, location: b.location || batchLoc, enabled: true }));
             let detectedPlan = BOOT.detected_plan || null;
             let activeQr = null;
+            let busyActionId = '';
+            let lastFocusCheckAt = 0;
 
             const identEl = document.getElementById('ident');
             const secretEl = document.getElementById('secret');
             const apiBaseEl = document.getElementById('apiBase');
             const msgEl = document.getElementById('statusMsg');
+
+            function escHtml(v) {
+              return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+            }
+
+            function getLocationOptions() {
+              const set = new Set(PRESET_LOCS);
+              if (batchLoc) set.add(batchLoc);
+              (selBoards || []).forEach(b => { if (b && b.location) set.add(String(b.location).trim()); });
+              (bridge.boards || []).forEach(b => { if (b && b.location) set.add(String(b.location).trim()); });
+              return Array.from(set).filter(Boolean);
+            }
+
+            function renderBatchLocSelect() {
+              const sel = document.getElementById('batchLocSel');
+              if (!sel) return;
+              const opts = getLocationOptions();
+              sel.innerHTML = opts.map(loc => `<option value="${escHtml(loc)}" ${loc === batchLoc ? 'selected' : ''}>${escHtml(loc)}</option>`).join('')
+                + '<option value="__custom__">+ Nhập kho...</option>';
+              sel.value = opts.includes(batchLoc) ? batchLoc : 'A1';
+            }
+
+            function onBatchLocChange(val) {
+              const customInp = document.getElementById('batchLocCustom');
+              if (val === '__custom__') {
+                customInp.style.display = 'inline-block';
+                customInp.value = '';
+                customInp.focus();
+                return;
+              }
+              customInp.style.display = 'none';
+              batchLoc = String(val || 'A1').trim() || 'A1';
+              selBoards.forEach(b => { b.location = batchLoc; });
+              editingLocIdx = -1;
+              renderSelBoards();
+            }
+
+            function applyBatchCustomLoc() {
+              const customInp = document.getElementById('batchLocCustom');
+              const v = (customInp.value || '').trim().toUpperCase();
+              customInp.style.display = 'none';
+              if (v) {
+                batchLoc = v;
+                selBoards.forEach(b => { b.location = v; });
+              }
+              renderBatchLocSelect();
+              renderSelBoards();
+            }
+
+            function onRowLocChange(idx, val) {
+              if (val === '__custom__') {
+                editingLocIdx = idx;
+                renderSelBoards();
+                setTimeout(() => {
+                  const inp = document.getElementById('rowLocInp_' + idx);
+                  if (inp) { inp.focus(); inp.select(); }
+                }, 10);
+                return;
+              }
+              editingLocIdx = -1;
+              if (selBoards[idx]) selBoards[idx].location = String(val || 'A1').trim() || 'A1';
+            }
+
+            function finishRowCustomLoc(idx, val) {
+              editingLocIdx = -1;
+              const v = String(val || '').trim().toUpperCase();
+              if (selBoards[idx] && v) selBoards[idx].location = v;
+              renderBatchLocSelect();
+              renderSelBoards();
+            }
+
+            function setActionBusy(actionId, busy) {
+              busyActionId = busy ? actionId : '';
+              const map = {
+                loadBridge: [['btnLoadBridge', 'Đang tải Cloud…', 'Làm mới Cloud'], ['btnLoginBridge', 'Đang kết nối…', 'Kết nối']],
+                pushPlan: [['btnPushPlan', 'Đang đẩy Mặt bằng…', 'Đẩy Mặt bằng lên Web']],
+                pushBoards: [['btnPushBoards', 'Đang đẩy & tạo Tem QR…', 'Đẩy vào Kho & Tạo Tem QR']],
+              };
+              const list = map[actionId] || [];
+              list.forEach(([id, busyTxt, idleTxt]) => {
+                const el = document.getElementById(id);
+                if (!el) return;
+                el.disabled = !!busy;
+                el.classList.toggle('is-busy', !!busy);
+                el.textContent = busy ? busyTxt : idleTxt;
+              });
+            }
 
             function showMsg(text, kind) {
               msgEl.textContent = text || '';
@@ -486,6 +669,7 @@ module MKG
 
             function loadBridge() {
               clearMsg();
+              setActionBusy('loadBridge', true);
               sketchup.loadBridge(JSON.stringify({
                 api_base: apiBaseEl.value.trim(),
                 identity: connected ? '' : identEl.value.trim(),
@@ -512,29 +696,37 @@ module MKG
             }
 
             function renderSelBoards() {
+              renderBatchLocSelect();
               const tbody = document.getElementById('selBoardsBody');
               if (!selBoards.length) {
                 tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:#64748b">Chưa chọn tấm ván nào trong SketchUp — chọn Group/Component/Face rồi bấm Quét lại lựa chọn</td></tr>';
                 return;
               }
-              tbody.innerHTML = selBoards.map((b, i) => `
-                <tr>
-                  <td><input type="checkbox" ${b.enabled ? 'checked' : ''} onchange="selBoards[${i}].enabled=this.checked" /></td>
-                  <td>
-                    <input type="text" value="${String(b.code || b.label || '').replace(/"/g, '&quot;')}" oninput="selBoards[${i}].code=this.value" />
-                    ${b.qr_id ? `<div style="font-size:10.5px;color:#059669;font-weight:700">● Giữ nguyên QR ${b.qr_id}</div>` : ''}
-                  </td>
-                  <td style="width:66px"><input type="text" value="${String(b.location || 'A1').replace(/"/g, '&quot;')}" oninput="selBoards[${i}].location=this.value" /></td>
-                  <td style="width:86px">
-                    <select onchange="selBoards[${i}].material=this.value">
-                      ${['MDF','HDF','Plywood','Acrylic','Compact','Khác'].map(m => `<option value="${m}" ${b.material===m?'selected':''}>${m}</option>`).join('')}
-                    </select>
-                  </td>
-                  <td style="width:58px"><input type="number" value="${b.thickness || 18}" oninput="selBoards[${i}].thickness=Number(this.value)||18" /></td>
-                  <td style="width:90px"><input type="text" value="${String(b.color || '').replace(/"/g, '&quot;')}" oninput="selBoards[${i}].color=this.value" /></td>
-                  <td style="white-space:nowrap">${b.width_mm}×${b.height_mm}</td>
-                </tr>
-              `).join('');
+              const locOpts = getLocationOptions();
+              tbody.innerHTML = selBoards.map((b, i) => {
+                const curLoc = String(b.location || batchLoc || 'A1').trim() || 'A1';
+                const locCell = editingLocIdx === i
+                  ? `<input id="rowLocInp_${i}" type="text" value="${escHtml(curLoc)}" style="width:84px" onblur="finishRowCustomLoc(${i}, this.value)" onkeydown="if(event.key==='Enter') finishRowCustomLoc(${i}, this.value)" />`
+                  : `<select style="width:84px" onchange="onRowLocChange(${i}, this.value)">${locOpts.map(loc => `<option value="${escHtml(loc)}" ${loc===curLoc?'selected':''}>${escHtml(loc)}</option>`).join('')}<option value="__custom__">+ Nhập...</option></select>`;
+                return `
+                  <tr>
+                    <td><input type="checkbox" ${b.enabled ? 'checked' : ''} onchange="selBoards[${i}].enabled=this.checked" /></td>
+                    <td>
+                      <input type="text" value="${escHtml(b.code || b.label || '')}" oninput="selBoards[${i}].code=this.value" />
+                      ${b.qr_id ? `<div style="font-size:10.5px;color:#059669;font-weight:700">● Giữ nguyên QR ${escHtml(b.qr_id)}</div>` : ''}
+                    </td>
+                    <td style="width:88px">${locCell}</td>
+                    <td style="width:88px">
+                      <select onchange="selBoards[${i}].material=this.value">
+                        ${['MDF','HDF','Plywood','Acrylic','Compact','Khác'].map(m => `<option value="${m}" ${b.material===m?'selected':''}>${m}</option>`).join('')}
+                      </select>
+                    </td>
+                    <td style="width:76px;min-width:76px"><input type="number" style="width:70px;text-align:center;padding:5px 4px" value="${b.thickness || 18}" oninput="selBoards[${i}].thickness=Number(this.value)||18" /></td>
+                    <td style="width:92px"><input type="text" value="${escHtml(b.color || '')}" oninput="selBoards[${i}].color=this.value" /></td>
+                    <td style="white-space:nowrap">${b.width_mm}×${b.height_mm}</td>
+                  </tr>
+                `;
+              }).join('');
             }
 
             function renderBridge() {
@@ -545,8 +737,8 @@ module MKG
               pQCard.style.display = pQ.length ? 'block' : 'none';
               document.getElementById('planQueueBody').innerHTML = pQ.map(q => `
                 <tr>
-                  <td><b>${q.title}</b> <span style="color:#64748b">(${q.owner_name})</span></td>
-                  <td class="row-actions"><button type="button" class="primary" onclick="doPullPlan('${q.item_id}','${q.id}')">Nhận &amp; Dựng 3D Ngay</button></td>
+                  <td><b>${escHtml(q.title)}</b> <span style="color:#64748b">(${escHtml(q.owner_name)})</span></td>
+                  <td class="row-actions"><button type="button" class="primary" onclick="doPullPlan('${escHtml(q.item_id)}','${escHtml(q.id)}', this)">Nhận &amp; Dựng 3D Ngay</button></td>
                 </tr>
               `).join('');
 
@@ -554,10 +746,10 @@ module MKG
               const plans = (bridge.plans || []).filter(p => !pq || (p.name + ' ' + p.project_name).toLowerCase().includes(pq));
               document.getElementById('planListBody').innerHTML = plans.length ? plans.map(p => `
                 <tr>
-                  <td><b>${p.name}</b></td>
-                  <td>${p.project_name}</td>
+                  <td><b>${escHtml(p.name)}</b></td>
+                  <td>${escHtml(p.project_name)}</td>
                   <td>${p.walls} tường · ${p.rooms} phòng · ${p.furniture} đồ</td>
-                  <td class="row-actions"><button type="button" class="primary" onclick="doPullPlan('${p.item_id}','')">Kéo 3D vào SketchUp</button></td>
+                  <td class="row-actions"><button type="button" class="primary" onclick="doPullPlan('${escHtml(p.item_id)}','', this)">Kéo 3D vào SketchUp</button></td>
                 </tr>
               `).join('') : '<tr><td colspan="4" style="text-align:center;color:#64748b">Chưa có mặt bằng nào trên Cloud</td></tr>';
 
@@ -565,8 +757,8 @@ module MKG
               bQCard.style.display = bQ.length ? 'block' : 'none';
               document.getElementById('boardQueueBody').innerHTML = bQ.map(q => `
                 <tr>
-                  <td><b>${q.title}</b> <span style="color:#64748b">(${q.owner_name})</span></td>
-                  <td class="row-actions"><button type="button" class="ok" onclick="doPullBoard('${q.item_id}','${q.id}')">Đặt Tấm Ván vào SketchUp</button></td>
+                  <td><b>${escHtml(q.title)}</b> <span style="color:#64748b">(${escHtml(q.owner_name)})</span></td>
+                  <td class="row-actions"><button type="button" class="ok" onclick="doPullBoard('${escHtml(q.item_id)}','${escHtml(q.id)}', this)">Đặt Tấm Ván vào SketchUp</button></td>
                 </tr>
               `).join('');
 
@@ -574,24 +766,28 @@ module MKG
               const boards = (bridge.boards || []).filter(b => !bq || `${b.code} ${b.location} ${b.material} ${b.color} ${b.width_mm}x${b.height_mm}`.toLowerCase().includes(bq));
               document.getElementById('boardListBody').innerHTML = boards.length ? boards.map((b, idx) => `
                 <tr>
-                  <td><b>${b.code}</b>${b.has_skp ? ' <span class="badge" style="padding:1px 5px;font-size:10px">.SKP</span>' : ''}</td>
-                  <td>Kho ${b.location}</td>
-                  <td>${b.material} ${b.thickness}mm ${b.color || ''}</td>
+                  <td><b>${escHtml(b.code)}</b>${b.has_skp ? ' <span class="badge" style="padding:1px 5px;font-size:10px">.SKP</span>' : ''}</td>
+                  <td><b>Kho ${escHtml(b.location || 'A1')}</b></td>
+                  <td>${escHtml(b.material)} ${b.thickness}mm ${escHtml(b.color || '')}</td>
                   <td>${b.width_mm}×${b.height_mm}</td>
-                  <td>${b.qr_id || '-'}</td>
+                  <td>${escHtml(b.qr_id || '-')}</td>
                   <td class="row-actions">
-                    ${b.qr_id ? `<button type="button" onclick="showQrFromIndex(${idx}, '${bq.replace(/'/g, '')}')">Tem QR</button>` : ''}
-                    <button type="button" class="primary" onclick="doPullBoard('${b.item_id}','')">Kéo SKP</button>
+                    ${b.qr_id ? `<button type="button" onclick="showQrFromIndex(${idx})">Tem QR</button>` : ''}
+                    <button type="button" class="primary" onclick="doPullBoard('${escHtml(b.item_id)}','', this)">Kéo SKP</button>
                   </td>
                 </tr>
               `).join('') : '<tr><td colspan="6" style="text-align:center;color:#64748b">Kho ván Cloud trống</td></tr>';
             }
 
-            function showQrFromIndex(idx, bq) {
+            function showQrFromIndex(idx) {
+              const bq = (document.getElementById('boardSearch').value || '').trim().toLowerCase();
               const boards = (bridge.boards || []).filter(b => !bq || `${b.code} ${b.location} ${b.material} ${b.color} ${b.width_mm}x${b.height_mm}`.toLowerCase().includes(bq));
               if (boards[idx]) {
                 activeQr = boards[idx];
                 renderActiveQr();
+                if (!activeQr.qr_svg && activeQr.qr_id) {
+                  sketchup.fetchBoardQr(activeQr.qr_id);
+                }
               }
             }
 
@@ -613,20 +809,24 @@ module MKG
               const pad = Math.max(maxX - minX, maxY - minY) * 0.08;
               const vb = `${minX - pad} ${minY - pad} ${(maxX - minX) + pad*2} ${(maxY - minY) + pad*2}`;
               const poly = pts.map(p => `${p.x},${p.y}`).join(' ');
+              const locLabel = escHtml(activeQr.location || 'A1');
+              const qrSvgBlock = activeQr.qr_svg
+                ? activeQr.qr_svg
+                : '<div style="width:90px;height:90px;display:flex;align-items:center;justify-content:center;font-size:10px;color:#64748b;border:1px dashed #cbd5e1">Đang tải QR…</div>';
 
               const stickerHtml = `
                 <div class="sticker" style="width:${wMm === 50 ? 250 : wMm === 100 ? 370 : 310}px;height:${Math.round((wMm === 50 ? 250 : wMm === 100 ? 370 : 310) * hMm / wMm)}px">
                   <div class="sticker-qr">
-                    ${activeQr.qr_svg || ''}
-                    <div style="font-family:monospace;font-size:9.5px;font-weight:700;margin-top:2px">${activeQr.qr_id}</div>
+                    ${qrSvgBlock}
+                    <div style="font-family:monospace;font-size:9.5px;font-weight:700;margin-top:2px">${escHtml(activeQr.qr_id)}</div>
                   </div>
                   <div class="sticker-info">
                     <div>
                       <div style="display:flex;justify-content:space-between;gap:4px;align-items:flex-start">
-                        <b style="font-size:12px;line-height:1.15;word-break:break-word">${activeQr.code}</b>
-                        <span style="border:1px solid #0f172a;border-radius:3px;padding:1px 4px;font-weight:800;font-size:10px;white-space:nowrap">KHO ${activeQr.location || 'A1'}</span>
+                        <b style="font-size:12px;line-height:1.15;word-break:break-word">${escHtml(activeQr.code)}</b>
+                        <span class="sticker-loc-tag">KHO ${locLabel}</span>
                       </div>
-                      <div style="font-size:10.5px;color:#334155;font-weight:600;margin-top:2px">${activeQr.material} ${activeQr.thickness}mm ${activeQr.color || ''}</div>
+                      <div style="font-size:10.5px;color:#334155;font-weight:600;margin-top:2px">${escHtml(activeQr.material)} ${activeQr.thickness}mm ${escHtml(activeQr.color || '')}</div>
                     </div>
                     <div style="display:flex;justify-content:space-between;align-items:flex-end;border-top:1px dashed #94a3b8;padding-top:4px">
                       <div style="font-size:11px;font-weight:800;line-height:1.2">
@@ -638,7 +838,11 @@ module MKG
                   </div>
                 </div>`;
 
-              document.getElementById('qrStageBox').innerHTML = stickerHtml + `<div style="font-size:11.5px;color:#475569">Link QR: <b style="font-family:monospace">${activeQr.qr_url}</b></div>`;
+              document.getElementById('qrStageBox').innerHTML = stickerHtml
+                + `<div style="font-size:12px;color:#334155;line-height:1.5">
+                     <div>Vị trí kệ: <b>KHO ${locLabel}</b> (quét QR hiện ngay đường dẫn kho cho nhân viên)</div>
+                     <div style="font-size:11px;color:#475569">Link QR: <b style="font-family:monospace">${escHtml(activeQr.qr_url)}</b></div>
+                   </div>`;
               document.getElementById('printArea').innerHTML = stickerHtml;
             }
 
@@ -647,18 +851,21 @@ module MKG
               window.print();
             }
 
-            function doPullPlan(itemId, queueId) {
+            function doPullPlan(itemId, queueId, btn) {
               clearMsg();
+              if (btn) { btn.disabled = true; btn.classList.add('is-busy'); }
               sketchup.pullPlan(JSON.stringify({ api_base: apiBaseEl.value.trim(), item_id: itemId, queue_id: queueId }));
             }
 
             function doPushPlan() {
               clearMsg();
+              setActionBusy('pushPlan', true);
               sketchup.pushPlan(JSON.stringify({ api_base: apiBaseEl.value.trim(), name: document.getElementById('pushPlanName').value.trim() }));
             }
 
             function doPushBoards() {
               clearMsg();
+              setActionBusy('pushBoards', true);
               sketchup.pushBoards(JSON.stringify({
                 api_base: apiBaseEl.value.trim(),
                 include_skp: document.getElementById('chkIncSkp').checked,
@@ -666,44 +873,82 @@ module MKG
               }));
             }
 
-            function doPullBoard(itemId, queueId) {
+            function doPullBoard(itemId, queueId, btn) {
               clearMsg();
+              if (btn) { btn.disabled = true; btn.classList.add('is-busy'); }
               sketchup.pullBoard(JSON.stringify({ api_base: apiBaseEl.value.trim(), item_id: itemId, queue_id: queueId }));
             }
 
             window.__mkgBridgeData = function(res) {
+              setActionBusy('loadBridge', false);
               connected = true;
               BOOT.auth = { ...(BOOT.auth || {}), name: res.auth_name, identity: res.auth_identity, api_base: res.api_base };
               bridge = res.bridge || { queue: [], plans: [], boards: [] };
               syncAuthUI();
+              renderBatchLocSelect();
               renderBridge();
             };
 
             window.__mkgSelectionUpdated = function(res) {
-              selBoards = (res.selected_boards || []).map(b => ({ ...b, enabled: true }));
+              editingLocIdx = -1;
+              selBoards = (res.selected_boards || []).map(b => ({
+                ...b,
+                location: b.qr_id && b.location ? b.location : (batchLoc || b.location || 'A1'),
+                enabled: true,
+              }));
               detectedPlan = res.detected_plan || null;
               renderSelBoards();
               renderDetectedPlan();
             };
 
+            window.__mkgQrSvgLoaded = function(res) {
+              if (!res || !res.qr_id || !res.qr_svg) return;
+              (bridge.boards || []).forEach(b => {
+                if (b.qr_id === res.qr_id) b.qr_svg = res.qr_svg;
+              });
+              if (activeQr && activeQr.qr_id === res.qr_id) {
+                activeQr.qr_svg = res.qr_svg;
+                renderActiveQr();
+              }
+            };
+
             window.__mkgActionDone = function(res) {
+              if (res.action_id) setActionBusy(res.action_id, false);
+              document.querySelectorAll('button.is-busy').forEach(b => { b.disabled = false; b.classList.remove('is-busy'); });
               showMsg(res.message || 'Thành công!', 'success');
               if (res.reload) loadBridge();
-              sketchup.refreshSelection();
             };
 
             window.__mkgBoardsPushed = function(res) {
+              setActionBusy('pushBoards', false);
               const items = res.items || [];
               if (items.length) {
+                // Cap nhat ngay trong bo nho thay vi reload lai toan bo Cloud de thao tac tuc thi
+                const existing = (bridge.boards || []).filter(b => !items.some(it => it.doc_id === b.doc_id || (it.qr_id && it.qr_id === b.qr_id)));
+                bridge.boards = [...items, ...existing];
+                let ptr = 0;
+                selBoards = selBoards.map(sb => {
+                  if (!sb.enabled) return sb;
+                  const saved = items[ptr++];
+                  return saved ? {
+                    ...sb,
+                    doc_id: saved.doc_id || sb.doc_id,
+                    qr_id: saved.qr_id || sb.qr_id,
+                    code: saved.code || sb.code,
+                    location: saved.location || sb.location,
+                  } : sb;
+                });
                 activeQr = items[0];
+                renderSelBoards();
+                renderBridge();
                 renderActiveQr();
-                showMsg(`Đã đẩy ${items.length} tấm ván vào Kho Ván & tạo Tem QR (${items.map(x => x.code).join(', ')})!`, 'success');
+                showMsg(`Đã đẩy ${items.length} tấm ván vào Kho ${items[0].location || 'A1'} & tạo Tem QR (${items.map(x => x.code).join(', ')})!`, 'success');
               }
-              loadBridge();
-              sketchup.refreshSelection();
             };
 
             window.__mkgBridgeError = function(res) {
+              if (res && res.action_id) setActionBusy(res.action_id, false);
+              document.querySelectorAll('button.is-busy').forEach(b => { b.disabled = false; b.classList.remove('is-busy'); });
               const msg = (res && res.message) || 'Có lỗi kết nối';
               showMsg(msg, 'err');
               if (/đăng nhập|hết hạn|tài khoản|PIN/i.test(msg)) {
@@ -711,6 +956,13 @@ module MKG
                 syncAuthUI();
               }
             };
+
+            window.addEventListener('focus', function() {
+              const now = Date.now();
+              if (busyActionId || now - lastFocusCheckAt < 400) return;
+              lastFocusCheckAt = now;
+              sketchup.refreshSelection('0');
+            });
 
             syncAuthUI();
             setTab(activeTab);

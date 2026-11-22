@@ -4,6 +4,7 @@ require 'net/http'
 require 'uri'
 require 'openssl'
 require 'json'
+require 'thread'
 
 module MKG
   module KhaoSatExporter
@@ -12,6 +13,39 @@ module MKG
 
       PREF_SECTION = 'MKG_KhaoSat_Exporter'.freeze unless defined?(PREF_SECTION)
       DEFAULT_API_BASE = 'https://do.mkg.vn'.freeze unless defined?(DEFAULT_API_BASE)
+      HTTP_POOL_MUTEX = Mutex.new unless defined?(HTTP_POOL_MUTEX)
+      @http_pool = {} unless defined?(@http_pool)
+
+      def create_html_dialog(opts)
+        if UI::HtmlDialog.respond_to?(:mkg_orig_new)
+          UI::HtmlDialog.mkg_orig_new(opts)
+        else
+          UI::HtmlDialog.new(opts)
+        end
+      end
+
+      def run_async(work_proc, &on_done)
+        q = Queue.new
+        Thread.new do
+          begin
+            q.push([:ok, work_proc.call])
+          rescue StandardError => e
+            q.push([:err, e])
+          end
+        end
+        timer_id = nil
+        timer_id = UI.start_timer(0.025, true) do
+          next if q.empty?
+          UI.stop_timer(timer_id) if timer_id
+          kind, payload = q.pop
+          begin
+            on_done.call(kind == :ok, payload)
+          rescue StandardError
+            nil
+          end
+        end
+        timer_id
+      end
 
       def read_pref(key, fallback = '')
         v = Sketchup.read_default(PREF_SECTION, key.to_s, fallback)
@@ -35,8 +69,9 @@ module MKG
 
       def build_http(uri)
         http = Net::HTTP.new(uri.host, uri.port)
-        http.open_timeout = 15
+        http.open_timeout = 12
         http.read_timeout = 90
+        http.keep_alive_timeout = 45 if http.respond_to?(:keep_alive_timeout=)
         if uri.scheme == 'https'
           http.use_ssl = true
           http.verify_mode = OpenSSL::SSL::VERIFY_PEER
@@ -53,9 +88,40 @@ module MKG
         end
       end
 
+      def exec_keepalive(uri, req)
+        key = "#{uri.scheme}://#{uri.host}:#{uri.port}"
+        HTTP_POOL_MUTEX.synchronize do
+          attempts = 0
+          begin
+            attempts += 1
+            conn = @http_pool[key]
+            # Nếu plugin ngoài hook start/request thì fallback qua exec_http một lần an toàn
+            if conn && !conn.started?
+              conn.finish rescue nil
+              @http_pool.delete(key)
+              conn = nil
+            end
+            unless conn
+              http = build_http(uri)
+              if http.respond_to?(:mkg_orig_start)
+                return http.mkg_orig_start { |c| c.request(req) }
+              end
+              http.start
+              @http_pool[key] = http
+              conn = http
+            end
+            return conn.request(req)
+          rescue EOFError, IOError, Errno::ECONNRESET, Errno::EPIPE, OpenSSL::SSL::SSLError
+            old = @http_pool.delete(key)
+            old.finish rescue nil
+            retry if attempts < 2
+            raise
+          end
+        end
+      end
+
       def http_json(method, url_str, body_obj = nil, token = nil)
         uri = URI.parse(url_str)
-        http = build_http(uri)
         req_cls = case method.to_s.upcase
                   when 'POST' then Net::HTTP::Post
                   when 'PATCH' then Net::HTTP::Patch
@@ -63,12 +129,13 @@ module MKG
                   end
         req = req_cls.new(uri.request_uri)
         req['Accept'] = 'application/json'
+        req['Connection'] = 'keep-alive'
         req['Authorization'] = "Bearer #{token}" if token && !token.empty?
         if body_obj
           req['Content-Type'] = 'application/json; charset=utf-8'
           req.body = JSON.generate(body_obj).encode('UTF-8')
         end
-        res = exec_http(http, req)
+        res = exec_keepalive(uri, req)
         raw = res.body.to_s.force_encoding('UTF-8')
         parsed = begin
           JSON.parse(raw)
@@ -80,15 +147,16 @@ module MKG
 
       def http_get_binary(url_str, token = nil)
         uri = URI.parse(url_str)
-        http = build_http(uri)
         req = Net::HTTP::Get.new(uri.request_uri)
+        req['Connection'] = 'keep-alive'
         req['Authorization'] = "Bearer #{token}" if token && !token.empty?
-        res = exec_http(http, req)
+        res = exec_keepalive(uri, req)
         raise "HTTP #{res.code}: không tải được file nhị phân" unless res.code.to_i >= 200 && res.code.to_i < 300
         res.body
       end
 
-      def authenticate!(base_url, identity, secret)
+      # Chạy thuần HTTP (không chạm Sketchup API) để gọi an toàn trong Thread nền
+      def authenticate_http(base_url, identity, secret)
         ident = identity.to_s.strip
         sec = secret.to_s.strip
         raise 'Vui lòng nhập Tài khoản (Email/Username) và PIN hoặc Mật khẩu.' if ident.empty? || sec.empty?
@@ -116,11 +184,7 @@ module MKG
             disp = rec['username'].to_s.strip if disp.empty?
             disp = rec['email'].to_s.strip if disp.empty?
             disp = ident if disp.empty?
-            write_pref('api_base', base_url)
-            write_pref('auth_token', token)
-            write_pref('auth_identity', ident)
-            write_pref('auth_name', disp)
-            return { 'token' => token, 'name' => disp, 'identity' => ident }
+            return { 'base_url' => base_url, 'token' => token, 'name' => disp, 'identity' => ident }
           elsif res[:data]['message'].to_s != '' && res[:code] >= 500
             last_msg = "Lỗi máy chủ (#{res[:code]}): #{res[:data]['message']}"
             break
@@ -130,34 +194,64 @@ module MKG
         raise last_msg
       end
 
-      def resolve_auth(api_base_arg = nil, identity_arg = nil, secret_arg = nil)
+      def capture_auth_ctx(api_base_arg = nil, identity_arg = nil, secret_arg = nil)
         base_url = normalize_api_base(api_base_arg || read_pref('api_base', DEFAULT_API_BASE))
         token = read_pref('auth_token', '')
         ident = identity_arg.to_s.strip
         sec = secret_arg.to_s.strip
-
-        if !ident.empty? && !sec.empty?
-          auth_res = authenticate!(base_url, ident, sec)
-          token = auth_res['token']
-        elsif token.empty?
-          raise 'Chưa đăng nhập tài khoản do.mkg.vn — hãy nhập Email/Username và PIN hoặc Mật khẩu.'
-        else
-          write_pref('api_base', base_url)
-        end
-        [base_url, token, ident, sec]
+        auth_name = read_pref('auth_name', '')
+        auth_ident = read_pref('auth_identity', '')
+        raise 'Chưa đăng nhập tài khoản do.mkg.vn — hãy nhập Email/Username và PIN hoặc Mật khẩu.' if ident.empty? && sec.empty? && token.empty?
+        {
+          base_url: base_url,
+          token: token,
+          ident: ident,
+          sec: sec,
+          auth_name: auth_name,
+          auth_identity: auth_ident
+        }
       end
 
-      def request_authed_json(method, path, body_obj = nil, api_base_arg: nil, identity: nil, secret: nil)
-        base_url, token, ident, sec = resolve_auth(api_base_arg, identity, secret)
+      def apply_auth_ctx(res)
+        return unless res.is_a?(Hash)
+        write_pref('api_base', res[:base_url]) if res[:base_url].to_s != ''
+        if res[:clear_token]
+          write_pref('auth_token', '')
+          write_pref('auth_name', '')
+        elsif res[:new_auth]
+          na = res[:new_auth]
+          write_pref('api_base', na['base_url'])
+          write_pref('auth_token', na['token'])
+          write_pref('auth_identity', na['identity'])
+          write_pref('auth_name', na['name'])
+        end
+      end
+
+      def request_authed_json_ctx(ctx, method, path, body_obj = nil)
+        base_url = ctx[:base_url]
+        token = ctx[:token].to_s
+        ident = ctx[:ident].to_s
+        sec = ctx[:sec].to_s
+        new_auth = nil
+
+        if !ident.empty? && !sec.empty?
+          new_auth = authenticate_http(base_url, ident, sec)
+          token = new_auth['token']
+        elsif token.empty?
+          raise 'Chưa đăng nhập tài khoản do.mkg.vn — hãy nhập Email/Username và PIN hoặc Mật khẩu.'
+        end
+
         url = "#{base_url}/api/#{path.sub(%r{\A/+}, '')}"
         res = http_json(method, url, body_obj, token)
         if res[:code] == 401
-          write_pref('auth_token', '')
           if !ident.empty? && !sec.empty?
-            auth_res = authenticate!(base_url, ident, sec)
-            res = http_json(method, url, body_obj, auth_res['token'])
+            new_auth = authenticate_http(base_url, ident, sec)
+            token = new_auth['token']
+            res = http_json(method, url, body_obj, token)
           else
-            raise 'Phiên đăng nhập đã hết hạn — vui lòng nhập lại tài khoản/PIN.'
+            err = RuntimeError.new('Phiên đăng nhập đã hết hạn — vui lòng nhập lại tài khoản/PIN.')
+            err.instance_variable_set(:@mkg_clear_token, true)
+            raise err
           end
         end
         unless res[:code] >= 200 && res[:code] < 300
@@ -165,7 +259,32 @@ module MKG
           msg = "HTTP #{res[:code]}: #{res[:raw][0, 180]}" if msg.empty?
           raise msg
         end
-        { base_url: base_url, token: token, data: res[:data] }
+        {
+          base_url: base_url,
+          token: token,
+          auth_name: new_auth ? new_auth['name'] : ctx[:auth_name],
+          auth_identity: new_auth ? new_auth['identity'] : ctx[:auth_identity],
+          new_auth: new_auth,
+          data: res[:data]
+        }
+      end
+
+      def authenticate!(base_url, identity, secret)
+        na = authenticate_http(base_url, identity, secret)
+        apply_auth_ctx({ new_auth: na })
+        { 'token' => na['token'], 'name' => na['name'], 'identity' => na['identity'] }
+      end
+
+      def request_authed_json(method, path, body_obj = nil, api_base_arg: nil, identity: nil, secret: nil)
+        ctx = capture_auth_ctx(api_base_arg, identity, secret)
+        begin
+          res = request_authed_json_ctx(ctx, method, path, body_obj)
+          apply_auth_ctx(res)
+          { base_url: res[:base_url], token: res[:token], data: res[:data] }
+        rescue StandardError => e
+          write_pref('auth_token', '') if e.instance_variable_get(:@mkg_clear_token)
+          raise
+        end
       end
     end
   end

@@ -4,7 +4,7 @@ import {
     Printer, RefreshCw, UploadCloud,
 } from 'lucide-react';
 import * as pb from '../lib/pb';
-import { BOARD_STATUS_LABELS, boardOutlineSvgData } from '../lib/boardQr';
+import { BOARD_STATUS_LABELS, WAREHOUSE_LOCATIONS, boardOutlineSvgData } from '../lib/boardQr';
 import { generateBoardDxf, boardFileName } from '../lib/boardDxf';
 import { dist } from '../lib/geometry';
 import { downloadText } from '../lib/export';
@@ -175,6 +175,12 @@ export default function BoardQrViewer({ qrId, onBackToApp }) {
     }
 
     const statusText = BOARD_STATUS_LABELS[boardMeta.market_status] || boardMeta.market_status;
+    const locText = boardMeta.location || 'A1';
+    const routeHint = boardMeta.market_status === 'reserved'
+        ? `Đang giữ cắt — phần dư trả lại kệ KHO ${locText}`
+        : (boardMeta.market_status === 'used' || boardMeta.market_status === 'sold')
+            ? `Tấm ván đã xuất / dùng hết (vị trí cũ: KHO ${locText})`
+            : `Nhân viên đặt / lấy tấm ván tại đúng kệ KHO ${locText}`;
 
     return (
         <div className="qr-viewer-wrap">
@@ -195,9 +201,17 @@ export default function BoardQrViewer({ qrId, onBackToApp }) {
 
             <main className="qr-viewer-body">
                 <div className="qr-viewer-card mkg-folder-card">
+                    <div className="qr-route-banner">
+                        <div className="qr-route-kicker"><MapPin size={16} /> VỊ TRÍ TRONG KHO (MANG TỚI)</div>
+                        <div className="qr-route-main">
+                            <strong>KHO {locText}</strong>
+                            <span>{routeHint}</span>
+                        </div>
+                    </div>
+
                     <div className="qr-viewer-badges">
                         <span className={`qr-status-pill st-${boardMeta.market_status}`}>{statusText}</span>
-                        <span className="qr-loc-pill"><MapPin size={13} /> Kho {boardMeta.location || 'A1'}</span>
+                        <span className="qr-loc-pill"><MapPin size={13} /> Kho {locText}</span>
                         {boardMeta.has_skp && <span className="qr-skp-pill"><Box size={13} /> Có file .SKP</span>}
                     </div>
 
@@ -257,6 +271,19 @@ export default function BoardQrViewer({ qrId, onBackToApp }) {
                             >
                                 <Check size={14} /> Lưu vị trí
                             </button>
+                        </div>
+                        <div className="chip-preset-row" style={{ marginBottom: 10 }}>
+                            {WAREHOUSE_LOCATIONS.map(locOpt => (
+                                <button
+                                    key={locOpt}
+                                    type="button"
+                                    disabled={busyAction}
+                                    className={`chip ${locText.toUpperCase() === locOpt ? 'on' : ''}`}
+                                    onClick={() => { setLocInput(locOpt); handleUpdateStatus(boardMeta.market_status, locOpt); }}
+                                >
+                                    {locOpt}
+                                </button>
+                            ))}
                         </div>
                         <div className="qr-status-actions">
                             {[

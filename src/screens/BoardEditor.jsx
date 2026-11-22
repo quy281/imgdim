@@ -5,6 +5,7 @@ import {
     Save, Settings2, Store, UploadCloud,
 } from 'lucide-react';
 import BoardQrLabelModal from '../plan/BoardQrLabelModal';
+import { WAREHOUSE_LOCATIONS } from '../lib/boardQr';
 import PlanGrid from '../plan/PlanGrid';
 import Sheet from '../ui/Sheet';
 import NumPad from '../ui/NumPad';
@@ -123,11 +124,13 @@ export default function BoardEditor({ doc, onChange, onBack, onPushToSketchUp })
     const [showMarket, setShowMarket] = useState(false);
     const [marketDraft, setMarketDraft] = useState({ code: '', title: '', price: '', desc: '', status: 'available', photoThumb: '' });
     const [draft, setDraft] = useState([]);
+    const [dragOutline, setDragOutline] = useState(null);
     const stageRef = useRef(null);
     const wrapRef = useRef(null);
     const marketPhotoRef = useRef(null);
 
-    const board = doc.board || { outline: rectOutline() };
+    const rawBoard = doc.board || { outline: rectOutline() };
+    const board = dragOutline ? { ...rawBoard, outline: dragOutline } : rawBoard;
     const pts = board.outline || [];
     const settings = doc.settings || {};
 
@@ -452,14 +455,17 @@ export default function BoardEditor({ doc, onChange, onBack, onPushToSketchUp })
                                 draggable
                                 onDragMove={(e) => {
                                     const raw = snapToBoardBoundary(snapToGrid(e.target.position(), settings.gridMinor || 50), v.scale);
-                                    const pos = movePointOrtho(docRef.current.board?.outline || [], i, raw);
+                                    const baseOutline = dragOutline || docRef.current.board?.outline || [];
+                                    const pos = movePointOrtho(baseOutline, i, raw);
                                     e.target.position(pos);
-                                    const next = moveBoardPoint(docRef.current.board, i, { x: Math.round(pos.x), y: Math.round(pos.y) });
-                                    onChange({ ...docRef.current, board: next, thumb: makeBoardThumb(next), updatedAt: Date.now() });
+                                    const next = moveBoardPoint({ ...docRef.current.board, outline: baseOutline }, i, { x: Math.round(pos.x), y: Math.round(pos.y) });
+                                    setDragOutline(next.outline);
                                 }}
                                 onDragEnd={(e) => {
                                     const raw = snapToBoardBoundary(snapToGrid(e.target.position(), settings.gridMinor || 50), v.scale);
-                                    const pos = movePointOrtho(docRef.current.board?.outline || [], i, raw);
+                                    const baseOutline = dragOutline || docRef.current.board?.outline || [];
+                                    const pos = movePointOrtho(baseOutline, i, raw);
+                                    setDragOutline(null);
                                     commit(moveBoardPoint(docRef.current.board, i, { x: Math.round(pos.x), y: Math.round(pos.y) }));
                                 }}
                             />
@@ -596,8 +602,9 @@ export default function BoardEditor({ doc, onChange, onBack, onPushToSketchUp })
                 </button>
                 <button className="sheet-row" onClick={() => setTextSheet({
                     title: 'Vị trí kho',
-                    initial: board.location,
+                    initial: board.location || 'A1',
                     placeholder: 'A1, A2...',
+                    presets: WAREHOUSE_LOCATIONS,
                     onOK: (location) => saveMeta({ location }),
                 })}>
                     <PackageOpen size={19} style={{ color: 'var(--ok)' }} />

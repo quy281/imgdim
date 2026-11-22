@@ -34,6 +34,20 @@ export default function TextSheet({ cfg, onClose }) {
                     onChange={e => setVal(e.target.value)}
                     onKeyDown={e => { if (e.key === 'Enter') submit(); }}
                 />
+                {Array.isArray(cfg.presets) && cfg.presets.length > 0 && (
+                    <div className="chip-preset-row">
+                        {cfg.presets.map(p => (
+                            <button
+                                key={p}
+                                type="button"
+                                className={`chip ${val.trim().toUpperCase() === p ? 'on' : ''}`}
+                                onClick={() => setVal(p)}
+                            >
+                                {p}
+                            </button>
+                        ))}
+                    </div>
+                )}
             </div>
             <div className="numpad-actions">
                 <button className="btn" onClick={onClose}>Hủy</button>

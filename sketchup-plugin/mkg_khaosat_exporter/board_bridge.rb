@@ -10,6 +10,8 @@ module MKG
       extend self
 
       ATTR_DICT = 'MKG_KhaoSat'.freeze unless defined?(ATTR_DICT)
+      AUTO_NAME_RE = /\A(?:Group|Component|Nh[oó]m|Instance|Definition)(?:\s*#\d+|#\d+)?\z/i unless defined?(AUTO_NAME_RE)
+      DEFAULT_MAT_RE = /\A(?:<Default>|Default|Material\d*)\z/i unless defined?(DEFAULT_MAT_RE)
 
       def read_attr(ent, key)
         val = ent.respond_to?(:get_attribute) ? ent.get_attribute(ATTR_DICT, key) : nil
@@ -17,6 +19,46 @@ module MKG
           val = ent.definition.get_attribute(ATTR_DICT, key)
         end
         val.to_s.strip
+      end
+
+      def valid_material_name(mat)
+        return nil unless mat
+        name = ''
+        name = mat.display_name.to_s.strip if mat.respond_to?(:display_name)
+        name = mat.name.to_s.strip if name.empty? && mat.respond_to?(:name)
+        name = name.encode('UTF-8', invalid: :replace, undef: :replace, replace: '')
+        return nil if name.empty? || DEFAULT_MAT_RE.match?(name)
+        name
+      end
+
+      def detect_board_material(ent, best_face, faces_tr)
+        if ent.respond_to?(:material)
+          m = valid_material_name(ent.material)
+          return m if m
+        end
+        if best_face && best_face.valid?
+          m = valid_material_name(best_face.material) || valid_material_name(best_face.back_material)
+          return m if m
+        end
+        weights = Hash.new(0.0)
+        faces_tr.each do |f, _tr|
+          next unless f.valid?
+          area = [f.area.to_f, 0.01].max
+          m1 = valid_material_name(f.material)
+          m2 = valid_material_name(f.back_material)
+          weights[m1] += area if m1
+          weights[m2] += area * 0.5 if m2 && m2 != m1
+        end
+        return '' if weights.empty?
+        weights.max_by { |_k, v| v }[0].to_s
+      end
+
+      def selection_signature(model)
+        return '' unless model
+        ids = model.selection.select do |e|
+          e.valid? && (e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance) || e.is_a?(Sketchup::Face))
+        end.map { |e| "#{e.entityID}:#{read_attr(e, 'board_qr_id')}:#{read_attr(e, 'board_location')}" }
+        ids.join('|')
       end
 
       def stamp_board_attrs(ent, doc_id:, qr_id:, code:, location:)
@@ -126,7 +168,8 @@ module MKG
         end
         width_mm = (max_u - min_u).round
         height_mm = (max_v - min_v).round
-        [outline, width_mm, height_mm, thick_mm]
+        mat_name = detect_board_material(ent, best_face, faces_tr)
+        [outline, width_mm, height_mm, thick_mm, mat_name]
       end
 
       def inspect_selected_boards(model)
@@ -134,20 +177,24 @@ module MKG
           e.valid? && (e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance) || e.is_a?(Sketchup::Face))
         end
         sel.each_with_index.map do |ent, idx|
-          outline, w_mm, h_mm, thick_mm = extract_board_outline(ent)
+          outline, w_mm, h_mm, thick_mm, mat_name = extract_board_outline(ent)
           raw_name = ent.respond_to?(:name) ? ent.name.to_s.strip : ''
           def_name = (ent.respond_to?(:definition) && ent.definition) ? ent.definition.name.to_s.strip : ''
-          mat_name = (ent.respond_to?(:material) && ent.material) ? ent.material.display_name.to_s.strip : ''
+          custom_inst = AUTO_NAME_RE.match?(raw_name) ? '' : raw_name
+          custom_def  = AUTO_NAME_RE.match?(def_name) ? '' : def_name
           doc_id = read_attr(ent, 'board_doc_id')
           qr_id  = read_attr(ent, 'board_qr_id')
           saved_code = read_attr(ent, 'board_code')
           saved_loc  = read_attr(ent, 'board_location')
-          label = [raw_name, def_name].reject(&:empty?).first || "Tấm ván #{idx + 1}"
+          preferred = [custom_inst, mat_name, custom_def].reject(&:empty?).first
+          label = preferred || [raw_name, def_name].reject(&:empty?).first || "Tấm ván #{idx + 1}"
+          clean_saved = AUTO_NAME_RE.match?(saved_code) ? '' : saved_code
+          auto_code = !clean_saved.empty? ? clean_saved : (preferred || label)
           {
             'idx' => idx,
             'entity' => ent,
             'label' => label,
-            'code' => saved_code,
+            'code' => auto_code,
             'doc_id' => doc_id,
             'qr_id' => qr_id,
             'material' => guess_material("#{label} #{mat_name}"),

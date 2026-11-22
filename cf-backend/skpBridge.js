@@ -147,7 +147,7 @@ function computeOutlineMetrics(pts) {
     return { widthMm, heightMm, areaM2 };
 }
 
-function buildPublicBoardQrPayload(row, origin) {
+function buildPublicBoardQrPayload(row, origin, { includeSvg = true } = {}) {
     let outline = [];
     try { outline = JSON.parse(row.outline_json || '[]'); } catch { outline = []; }
     const qrUrl = `${origin}/?qr=${encodeURIComponent(row.qr_id)}`;
@@ -170,10 +170,23 @@ function buildPublicBoardQrPayload(row, origin) {
         has_skp: !!row.skp_r2_key,
         skp_filename: row.skp_filename || `${asciiSlug(row.code || row.qr_id)}.skp`,
         qr_url: qrUrl,
-        qr_svg: buildQrSvg(qrUrl),
+        qr_svg: includeSvg ? buildQrSvg(qrUrl) : '',
         updated_ms: Number(row.updated_ms || 0),
         updated_by: row.updated_by || '',
     };
+}
+
+async function mapLimit(items, limit, fn) {
+    const out = new Array(items.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (cursor < items.length) {
+            const idx = cursor++;
+            out[idx] = await fn(items[idx], idx);
+        }
+    });
+    await Promise.all(workers);
+    return out;
 }
 
 async function resolvePrimaryTeamId(db, auth) {
@@ -192,8 +205,11 @@ async function resolvePrimaryTeamId(db, auth) {
     return '';
 }
 
-async function listAccessibleSurveyRows(env, auth, { kind = '' } = {}) {
-    let sql = 'SELECT * FROM survey_items WHERE deleted = 0';
+async function listAccessibleSurveyRows(env, auth, { kind = '', teamIds = null, light = false } = {}) {
+    const cols = light
+        ? 'id, owner, owner_name, item_id, kind, project_id, name, scope, team, updated_ms, data_json, data_r2_key'
+        : '*';
+    let sql = `SELECT ${cols} FROM survey_items WHERE deleted = 0`;
     const params = [];
     if (kind) {
         sql += ' AND kind = ?';
@@ -202,8 +218,8 @@ async function listAccessibleSurveyRows(env, auth, { kind = '' } = {}) {
     sql += ' ORDER BY updated_ms DESC LIMIT 500';
     const rows = (await env.DB.prepare(sql).bind(...params).all()).results || [];
     if (auth.su) return rows;
-    const teamIds = await getTeamIdsCached(env.DB, auth.id);
-    return rows.filter(r => r.owner === auth.id || (r.scope === 'team' && r.team && teamIds.has(r.team)));
+    const tSet = teamIds || await getTeamIdsCached(env.DB, auth.id);
+    return rows.filter(r => r.owner === auth.id || (r.scope === 'team' && r.team && tSet.has(r.team)));
 }
 
 async function getTeamIdsCached(db, userId) {
@@ -212,7 +228,7 @@ async function getTeamIdsCached(db, userId) {
 }
 
 async function ensureBoardInventoryProject(env, auth, teamId, nowMs, helpers) {
-    const projects = await listAccessibleSurveyRows(env, auth, { kind: 'project' });
+    const projects = await listAccessibleSurveyRows(env, auth, { kind: 'project', light: true });
     for (const p of projects) {
         const data = await loadJsonWithOffload(env, p.data_json, p.data_r2_key);
         const low = String(p.name || '').trim().toLowerCase();
@@ -589,27 +605,41 @@ export async function handleSketchUpBridge(req, env, auth, subPath, url, helpers
 
     const origin = url.origin;
 
-    // 1. Tong quan cau noi: Queue dang cho + Danh sach Mat bang + Danh sach Kho Van
+    // 1. Tong quan cau noi: Queue dang cho + Danh sach Mat bang + Danh sach Kho Van (song song hoa D1 + R2)
     if (req.method === 'GET' && subPath === '/sketchup/bridge') {
-        const tmIds = auth.su ? null : await getTeamIdsCached(env.DB, auth.id);
-        const qRows = (await env.DB.prepare(
-            "SELECT * FROM sketchup_queue WHERE status IN ('pending', 'pulled') ORDER BY created_ms DESC LIMIT 40"
-        ).all()).results || [];
+        const includeSvg = url.searchParams.get('with_svg') === '1';
+        const [tmIds, qRes, qrRes] = await Promise.all([
+            auth.su ? Promise.resolve(null) : getTeamIdsCached(env.DB, auth.id),
+            env.DB.prepare("SELECT * FROM sketchup_queue WHERE status IN ('pending', 'pulled') ORDER BY created_ms DESC LIMIT 40").all(),
+            env.DB.prepare('SELECT * FROM board_qr ORDER BY updated_ms DESC LIMIT 300').all(),
+        ]);
+        const qRows = qRes.results || [];
         const queue = qRows.filter(q => auth.su || q.owner === auth.id || (q.team && tmIds?.has(q.team)));
+        const qrRows = qrRes.results || [];
 
-        const allSurvey = await listAccessibleSurveyRows(env, auth);
+        const allSurvey = await listAccessibleSurveyRows(env, auth, { teamIds: tmIds, light: true });
         const projMap = new Map();
+        const docCandidates = [];
         for (const r of allSurvey) {
             if (r.kind === 'project') {
                 projMap.set(r.item_id, r.name || 'Dự án');
+            } else if (r.kind === 'doc') {
+                // Bo qua parse JSON cho anh chup/file inline khong phai plan/board
+                if (!r.data_r2_key && r.data_json && !r.data_json.includes('"plan"') && !r.data_json.includes('"board"')) {
+                    continue;
+                }
+                docCandidates.push(r);
             }
         }
 
+        const loadedDocs = await mapLimit(docCandidates, 12, async (r) => ({
+            row: r,
+            data: await loadJsonWithOffload(env, r.data_json, r.data_r2_key),
+        }));
+
         const plans = [];
         const docBoardsByItemId = new Map();
-        for (const r of allSurvey) {
-            if (r.kind !== 'doc') continue;
-            const data = await loadJsonWithOffload(env, r.data_json, r.data_r2_key);
+        for (const { row: r, data } of loadedDocs) {
             if (!data || typeof data !== 'object') continue;
             if (data.type === 'plan') {
                 plans.push({
@@ -627,7 +657,6 @@ export async function handleSketchUpBridge(req, env, auth, subPath, url, helpers
             }
         }
 
-        const qrRows = (await env.DB.prepare('SELECT * FROM board_qr ORDER BY updated_ms DESC LIMIT 300').all()).results || [];
         const qrByDocId = new Map();
         for (const qr of qrRows) {
             if (auth.su || qr.owner === auth.id || (qr.team && tmIds?.has(qr.team))) {
@@ -640,7 +669,7 @@ export async function handleSketchUpBridge(req, env, auth, subPath, url, helpers
         for (const [docId, qr] of qrByDocId.entries()) {
             seenDocIds.add(docId);
             boards.push({
-                ...buildPublicBoardQrPayload(qr, origin),
+                ...buildPublicBoardQrPayload(qr, origin, { includeSvg }),
                 item_id: docId,
                 project_id: qr.project_id || '',
             });
@@ -919,11 +948,10 @@ export async function handleSketchUpBridge(req, env, auth, subPath, url, helpers
             projectId = inv.item_id;
         }
 
-        const results = [];
-        for (const raw of list) {
-            if (!raw || typeof raw !== 'object') continue;
-            results.push(await upsertBoardQrAndDoc(env, auth, raw, { origin, teamId, projectId, nowMs, helpers }));
-        }
+        const validList = list.filter(raw => raw && typeof raw === 'object');
+        const results = await mapLimit(validList, 6, (raw) =>
+            upsertBoardQrAndDoc(env, auth, raw, { origin, teamId, projectId, nowMs, helpers })
+        );
         return helpers.jsonRes({ ok: true, count: results.length, project_id: projectId, items: results });
     }
 

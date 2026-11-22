@@ -8,6 +8,8 @@ export const THERMAL_LABEL_FORMATS = [
     { key: '100x70', label: 'Tem nhiệt 100 × 70 mm (Xưởng lớn)', wMm: 100, hMm: 70, compact: false },
 ];
 
+export const WAREHOUSE_LOCATIONS = ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'B1', 'B2', 'B3', 'B4', 'C1', 'C2', 'C3'];
+
 export const BOARD_STATUS_LABELS = {
     available: 'Còn trong kho',
     reserved: 'Đang giữ / sắp cắt',
@@ -122,10 +124,14 @@ export function buildThermalLabelPrintHtml(meta, formatKey = '80x50') {
   .loc {
     font-size: ${fmt.compact ? 8 : 10}pt;
     font-weight: 900;
-    padding: 0.6mm 1.8mm;
+    padding: 0.7mm 2mm;
+    background: #0f172a;
+    color: #ffffff;
     border: 0.4mm solid #0f172a;
     border-radius: 1mm;
     white-space: nowrap;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
   .spec { font-size: ${fmt.compact ? 6.5 : 8}pt; font-weight: 700; color: #1e293b; line-height: 1.25; }
   .dim-row {
@@ -216,11 +222,12 @@ export async function renderThermalLabelPngBlob(meta, formatKey = '80x50') {
 
     const locText = `KHO ${meta.location || 'A1'}`;
     ctx.font = `800 ${Math.round(dpm * (fmt.compact ? 2.9 : 3.6))}px Arial, sans-serif`;
-    const locW = Math.min(iw * 0.42, ctx.measureText(locText).width + dpm * 2.8);
-    ctx.strokeStyle = '#0f172a';
-    ctx.lineWidth = 2.5;
-    ctx.strokeRect(W - pad - locW, pad, locW, dpm * (fmt.compact ? 4.8 : 5.8));
+    const locW = Math.min(iw * 0.44, ctx.measureText(locText).width + dpm * 2.8);
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(W - pad - locW, pad, locW, dpm * (fmt.compact ? 4.8 : 5.8));
+    ctx.fillStyle = '#ffffff';
     ctx.fillText(locText, W - pad - locW + dpm * 1.1, pad + dpm * (fmt.compact ? 3.5 : 4.2), locW - dpm * 1.8);
+    ctx.fillStyle = '#0f172a';
 
     ctx.font = `800 ${Math.round(dpm * (fmt.compact ? 3.1 : 3.9))}px Arial, sans-serif`;
     ctx.fillText(String(meta.code || ''), ix, pad + dpm * 3.8, Math.max(40, iw - locW - dpm * 1.5));

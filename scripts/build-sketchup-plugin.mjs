@@ -64,8 +64,8 @@ function encodePngRgba(width, height, pixels) {
     ]);
 }
 
-/** Vẽ icon khối 3D isometric xanh dương MKG + điểm nhấn đỏ SketchUp */
-function renderPluginIcon(size) {
+/** Vẽ icon toolbar MKG sắc nét theo từng chức năng (pkg / plan / board) */
+function renderPluginIcon(size, variant = 'pkg') {
     const pixels = Buffer.alloc(size * size * 4);
     const cx = size / 2;
     const cy = size / 2;
@@ -79,35 +79,72 @@ function renderPluginIcon(size) {
         pixels[idx + 3] = a;
     };
 
+    const bg = variant === 'plan'
+        ? [5, 150, 105]      // #059669 Xanh ngoc — Mat bang Web <-> SketchUp
+        : variant === 'board'
+            ? [217, 119, 6]  // #D97706 Cam ho phach — Kho Van & Tem QR
+            : [29, 78, 216]; // #1D4ED8 Xanh duong — Xuat Mau 3D
+
     for (let y = 0; y < size; y++) {
         for (let x = 0; x < size; x++) {
-            // Nền bo tròn xanh đậm
+            // Nền bo tròn theo từng module
             const nx = (x + 0.5 - cx) / (size * 0.46);
             const ny = (y + 0.5 - cy) / (size * 0.46);
             const rr = Math.max(Math.abs(nx), Math.abs(ny));
             const corner = Math.hypot(Math.max(0, Math.abs(nx) - 0.62), Math.max(0, Math.abs(ny) - 0.62));
             if (rr <= 1 && corner <= 0.38) {
-                blend(x, y, 29, 78, 216, 255);
+                blend(x, y, bg[0], bg[1], bg[2], 255);
             } else {
                 blend(x, y, 0, 0, 0, 0);
+                continue;
             }
 
-            // Hộp isometric 3D trắng / xanh nhạt / đỏ ở giữa
             const dx = (x + 0.5 - cx) / (size * 0.32);
             const dy = (y + 0.5 - cy) / (size * 0.32);
-            if (Math.abs(dx) <= 0.88 && dy >= -0.95 && dy <= 0.95) {
-                // Mặt trên (diamond): -0.95..0
-                const topHalf = 0.88 * (1 - Math.abs(dy + 0.45) / 0.5);
-                if (dy >= -0.95 && dy <= 0.05 && Math.abs(dx) <= topHalf) {
+
+            if (variant === 'plan') {
+                // Mặt bằng kiến trúc: khung tường trắng + vách ngăn + cửa vàng sáng
+                const inBox = Math.abs(dx) <= 0.88 && Math.abs(dy) <= 0.88;
+                if (!inBox) continue;
+                const outer = Math.abs(dx) >= 0.62 || Math.abs(dy) >= 0.62;
+                const inner = (Math.abs(dx + 0.05) <= 0.14 && dy <= 0.15) || (Math.abs(dy - 0.08) <= 0.14 && dx >= -0.05);
+                const doorGap = dy >= 0.56 && dx >= 0.1 && dx <= 0.52;
+                const winGap = dx <= -0.56 && Math.abs(dy + 0.15) <= 0.25;
+                if (doorGap) {
+                    blend(x, y, 253, 224, 71, 255); // Cửa đi vàng nổi bật
+                } else if (winGap) {
+                    blend(x, y, 110, 231, 183, 255); // Cửa sổ
+                } else if (outer || inner) {
+                    blend(x, y, 255, 255, 255, 255); // Tường trắng sắc nét
+                }
+            } else if (variant === 'board') {
+                // Kho Ván + Tem QR: tấm ván khuyết trắng góc trái dưới + tem QR đậm góc phải trên
+                const inQr = dx >= -0.02 && dx <= 0.9 && dy >= -0.9 && dy <= 0.02;
+                const inPanel = dx >= -0.88 && dx <= 0.86 && dy >= -0.86 && dy <= 0.88 && !(dx >= -0.1 && dy <= 0.1);
+                if (inQr) {
+                    const qx = Math.floor(((dx + 0.02) / 0.92) * 5);
+                    const qy = Math.floor(((dy + 0.9) / 0.92) * 5);
+                    const isDark = (qx === 0 || qx === 4 || qy === 0 || qy === 4 || (qx === 2 && qy === 2));
+                    if (isDark) blend(x, y, 15, 23, 42, 255);
+                    else blend(x, y, 255, 255, 255, 255);
+                } else if (inPanel) {
                     blend(x, y, 248, 250, 252, 255);
-                } else {
-                    const sideTop = -0.45 + Math.abs(dx) * 0.56;
-                    const sideBot = 0.92 - (0.88 - Math.abs(dx)) * 0.52;
-                    if (dy >= sideTop && dy <= sideBot && Math.abs(dx) <= 0.86) {
-                        if (dx < 0) {
-                            blend(x, y, 191, 219, 254, 255); // mặt trái sáng
-                        } else {
-                            blend(x, y, 225, 29, 72, 255); // mặt phải nhấn đỏ MKG
+                }
+            } else {
+                // Hộp isometric 3D trắng / xanh nhạt / đỏ ở giữa (Xuất Thư viện)
+                if (Math.abs(dx) <= 0.88 && dy >= -0.95 && dy <= 0.95) {
+                    const topHalf = 0.88 * (1 - Math.abs(dy + 0.45) / 0.5);
+                    if (dy >= -0.95 && dy <= 0.05 && Math.abs(dx) <= topHalf) {
+                        blend(x, y, 248, 250, 252, 255);
+                    } else {
+                        const sideTop = -0.45 + Math.abs(dx) * 0.56;
+                        const sideBot = 0.92 - (0.88 - Math.abs(dx)) * 0.52;
+                        if (dy >= sideTop && dy <= sideBot && Math.abs(dx) <= 0.86) {
+                            if (dx < 0) {
+                                blend(x, y, 191, 219, 254, 255); // mặt trái sáng
+                            } else {
+                                blend(x, y, 225, 29, 72, 255); // mặt phải nhấn đỏ MKG
+                            }
                         }
                     }
                 }
@@ -208,8 +245,11 @@ function createZip(entries) {
 }
 
 fs.mkdirSync(ICONS_DIR, { recursive: true });
-fs.writeFileSync(path.join(ICONS_DIR, 'mkg_24.png'), renderPluginIcon(24));
-fs.writeFileSync(path.join(ICONS_DIR, 'mkg_32.png'), renderPluginIcon(32));
+for (const [prefix, variant] of [['mkg', 'pkg'], ['mkg_plan', 'plan'], ['mkg_board', 'board']]) {
+    for (const sz of [24, 32]) {
+        fs.writeFileSync(path.join(ICONS_DIR, `${prefix}_${sz}.png`), renderPluginIcon(sz, variant));
+    }
+}
 
 const files = collectFiles(PLUGIN_DIR);
 const zipEntries = files.map((f) => ({

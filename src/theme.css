@@ -3706,8 +3706,10 @@ a.cat-btn {
 
 .qr-sticker-loc {
     font-size: 11px;
-    font-weight: 800;
-    padding: 2px 6px;
+    font-weight: 900;
+    padding: 2px 7px;
+    background: #0f172a;
+    color: #fff;
     border: 1.5px solid #0f172a;
     border-radius: 4px;
     white-space: nowrap;
@@ -3924,6 +3926,52 @@ a.cat-btn {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
+}
+
+.qr-route-banner {
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
+    color: #fff;
+    border-radius: 11px;
+    padding: 11px 14px;
+    margin-bottom: 12px;
+}
+
+.qr-route-kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    color: #93c5fd;
+    margin-bottom: 4px;
+}
+
+.qr-route-main {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+}
+
+.qr-route-main strong {
+    font-size: 20px;
+    font-weight: 900;
+    letter-spacing: 0.4px;
+    color: #fde047;
+}
+
+.qr-route-main span {
+    font-size: 13px;
+    font-weight: 600;
+    color: #e2e8f0;
+}
+
+.chip-preset-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
 }
 
 

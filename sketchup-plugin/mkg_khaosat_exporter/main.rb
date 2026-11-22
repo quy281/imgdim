@@ -698,89 +698,23 @@ module MKG
     DEFAULT_API_BASE = 'https://do.mkg.vn'.freeze unless defined?(DEFAULT_API_BASE)
 
     def read_pref(key, fallback = '')
-      v = Sketchup.read_default(PREF_SECTION, key.to_s, fallback)
-      v.nil? ? fallback : v.to_s
-    rescue StandardError
-      fallback
+      CloudClient.read_pref(key, fallback)
     end
 
     def write_pref(key, val)
-      Sketchup.write_default(PREF_SECTION, key.to_s, val.to_s)
-    rescue StandardError
-      nil
+      CloudClient.write_pref(key, val)
     end
 
     def normalize_api_base(url)
-      s = url.to_s.strip.sub(%r{/+\z}, '')
-      s = DEFAULT_API_BASE if s.empty?
-      s = "https://#{s}" unless s.match?(%r{\Ahttps?://}i)
-      s
+      CloudClient.normalize_api_base(url)
     end
 
     def http_post_json(url_str, body_obj, token = nil)
-      uri = URI.parse(url_str)
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.open_timeout = 15
-      http.read_timeout = 90
-      if uri.scheme == 'https'
-        http.use_ssl = true
-        http.verify_mode = OpenSSL::SSL::VERIFY_PEER
-      end
-      req = Net::HTTP::Post.new(uri.request_uri)
-      req['Content-Type'] = 'application/json; charset=utf-8'
-      req['Accept'] = 'application/json'
-      req['Authorization'] = "Bearer #{token}" if token && !token.empty?
-      req.body = JSON.generate(body_obj).encode('UTF-8')
-      res = http.request(req)
-      raw = res.body.to_s.force_encoding('UTF-8')
-      parsed = begin
-        JSON.parse(raw)
-      rescue StandardError
-        {}
-      end
-      { code: res.code.to_i, data: parsed, raw: raw }
+      CloudClient.http_json('POST', url_str, body_obj, token)
     end
 
     def cloud_authenticate!(base_url, identity, secret)
-      ident = identity.to_s.strip
-      sec = secret.to_s.strip
-      raise 'Vui lòng nhập Tài khoản (Email/Username) và PIN hoặc Mật khẩu.' if ident.empty? || sec.empty?
-
-      candidates = []
-      if /\A\d{4,8}\z/.match?(sec)
-        candidates << ['collections/users/auth-with-password', "mkgks-#{sec}-v1"]
-        candidates << ['collections/_superusers/auth-with-password', sec] if ident.include?('@')
-        candidates << ['collections/users/auth-with-password', sec]
-      elsif ident.include?('@')
-        candidates << ['collections/_superusers/auth-with-password', sec]
-        candidates << ['collections/users/auth-with-password', sec]
-      else
-        candidates << ['collections/users/auth-with-password', sec]
-        candidates << ['collections/_superusers/auth-with-password', sec]
-      end
-
-      last_msg = 'Sai tài khoản, PIN hoặc mật khẩu.'
-      candidates.each do |path, pw|
-        res = http_post_json("#{base_url}/api/#{path}", { 'identity' => ident, 'password' => pw })
-        if res[:code] == 200 && res[:data]['token'].to_s != ''
-          token = res[:data]['token'].to_s
-          rec = res[:data]['record'] || {}
-          disp = rec['name'].to_s.strip
-          disp = rec['username'].to_s.strip if disp.empty?
-          disp = rec['email'].to_s.strip if disp.empty?
-          disp = ident if disp.empty?
-          write_pref('api_base', base_url)
-          write_pref('auth_token', token)
-          write_pref('auth_identity', ident)
-          write_pref('auth_name', disp)
-          return { 'token' => token, 'name' => disp, 'identity' => ident }
-        elsif res[:data]['message'].to_s != '' && res[:code] >= 500
-          last_msg = "Lỗi máy chủ (#{res[:code]}): #{res[:data]['message']}"
-          break
-        end
-      end
-
-      raise last_msg
+      CloudClient.authenticate!(base_url, identity, secret)
     end
 
     def build_export_items(model, targets, payload)
@@ -852,49 +786,31 @@ module MKG
       false
     end
 
-    def perform_export_cloud(model, targets, payload)
-      base_url = normalize_api_base(payload['api_base'] || read_pref('api_base', DEFAULT_API_BASE))
-      token = read_pref('auth_token', '')
-      ident = payload['identity'].to_s.strip
-      sec = payload['secret'].to_s.strip
-
-      if !ident.empty? && !sec.empty?
-        auth_res = cloud_authenticate!(base_url, ident, sec)
-        token = auth_res['token']
-      elsif token.empty?
-        raise 'Chưa đăng nhập tài khoản do.mkg.vn — hãy nhập Email/Username và PIN hoặc Mật khẩu.'
-      else
-        write_pref('api_base', base_url)
-      end
-
+    def prepare_export_cloud(model, targets, payload)
+      ctx = CloudClient.capture_auth_ctx(payload['api_base'], payload['identity'], payload['secret'])
       _chosen, exported_items, all_fadi = build_export_items(model, targets, payload)
       write_pref('target_library', all_fadi ? 'fadi' : 'global')
       req_body = {
         'library' => all_fadi ? 'fadi' : 'global',
         'items'   => exported_items
       }
+      { ctx: ctx, req_body: req_body, exported_items: exported_items, all_fadi: all_fadi }
+    end
 
-      res = http_post_json("#{base_url}/api/catalog/sketchup-import", req_body, token)
-      if res[:code] == 401
-        write_pref('auth_token', '')
-        if !ident.empty? && !sec.empty?
-          auth_res = cloud_authenticate!(base_url, ident, sec)
-          res = http_post_json("#{base_url}/api/catalog/sketchup-import", req_body, auth_res['token'])
-        else
-          raise 'Phiên đăng nhập đã hết hạn — vui lòng nhập lại tài khoản/PIN.'
-        end
-      end
+    def perform_export_cloud(model, targets, payload)
+      prep = prepare_export_cloud(model, targets, payload)
+      res = CloudClient.request_authed_json_ctx(prep[:ctx], 'POST', 'catalog/sketchup-import', prep[:req_body])
+      CloudClient.apply_auth_ctx(res)
+      finalize_export_cloud(prep, res)
+    end
 
-      unless res[:code] >= 200 && res[:code] < 300
-        msg = res[:data]['message'].to_s
-        msg = "HTTP #{res[:code]}: #{res[:raw][0, 180]}" if msg.empty?
-        raise msg
-      end
-
+    def finalize_export_cloud(prep, res)
+      exported_items = prep[:exported_items]
+      all_fadi = prep[:all_fadi]
       count = (res[:data]['count'] || exported_items.length).to_i
       libs = Array(res[:data]['catalogs']).map { |k| k == 'fadi' ? 'Thư viện FADI' : 'Kho chung' }.uniq.join(' + ')
       libs = all_fadi ? 'Thư viện FADI' : 'Kho chung' if libs.empty?
-      { ok: true, count: count, libs: libs, base_url: base_url }
+      { ok: true, count: count, libs: libs, base_url: res[:base_url] }
     end
 
     def quick_export_dae
@@ -1009,7 +925,7 @@ module MKG
       }
 
       @active_dialog.close rescue nil
-      dlg = UI::HtmlDialog.new(
+      dlg = CloudClient.create_html_dialog(
         dialog_title: "MKG Khảo Sát v#{PLUGIN_VERSION} — Xuất Thẳng Lên Thư Viện",
         preferences_key: 'com.mkg.khaosat.exporter',
         scrollable: true,
@@ -1031,24 +947,38 @@ module MKG
           payload = JSON.parse(json_str.to_s)
           mode = payload['mode'] || 'cloud'
           if mode == 'file'
+            @export_busy = false
             dlg.close
             perform_export_mkglib(model, targets, payload)
           else
-            res = perform_export_cloud(model, targets, payload)
-            dlg.close
-            UI.messagebox(
-              "Đã đẩy trực tiếp #{res[:count]} món nội thất lên Thư viện!\n\n" \
-              "Máy chủ: #{res[:base_url]}\n" \
-              "Danh mục: #{res[:libs]}\n\n" \
-              "Trên web do.mkg.vn, bấm biểu tượng Làm mới (↻) trong bảng Thư viện hoặc mở lại mặt bằng để dùng ngay."
-            )
+            prep = prepare_export_cloud(model, targets, payload)
+            CloudClient.run_async(-> {
+              CloudClient.request_authed_json_ctx(prep[:ctx], 'POST', 'catalog/sketchup-import', prep[:req_body])
+            }) do |ok, out|
+              @export_busy = false
+              if ok
+                CloudClient.apply_auth_ctx(out)
+                res = finalize_export_cloud(prep, out)
+                dlg.close if @active_dialog == dlg
+                UI.messagebox(
+                  "Đã đẩy trực tiếp #{res[:count]} món nội thất lên Thư viện!\n\n" \
+                  "Máy chủ: #{res[:base_url]}\n" \
+                  "Danh mục: #{res[:libs]}\n\n" \
+                  "Trên web do.mkg.vn, bấm biểu tượng Làm mới (↻) trong bảng Thư viện hoặc mở lại mặt bằng để dùng ngay."
+                )
+              else
+                CloudClient.write_pref('auth_token', '') if out.instance_variable_get(:@mkg_clear_token)
+                safe_msg = out.message.to_s.encode('UTF-8', invalid: :replace, undef: :replace, replace: '?')
+                err_json = JSON.generate({ 'message' => safe_msg })
+                dlg.execute_script("window.__mkgExportError && window.__mkgExportError((#{err_json}).message);") if @active_dialog == dlg
+              end
+            end
           end
         rescue StandardError => e
+          @export_busy = false
           safe_msg = e.message.to_s.encode('UTF-8', invalid: :replace, undef: :replace, replace: '?')
           err_json = JSON.generate({ 'message' => safe_msg })
           dlg.execute_script("window.__mkgExportError && window.__mkgExportError((#{err_json}).message);")
-        ensure
-          @export_busy = false
         end
       end
 
@@ -1329,13 +1259,17 @@ module MKG
 
       cmd_plan = UI::Command.new('Kết nối Mặt bằng (Web ↔ SketchUp)') { BridgeDialog.open_dialog(initial_tab: 'plan') }
       cmd_plan.tooltip = 'Kéo mặt bằng 3D từ do.mkg.vn vào SketchUp hoặc đẩy ngược mặt bằng từ SketchUp lên Web'
-      cmd_plan.small_icon = icon_24 if File.exist?(icon_24)
-      cmd_plan.large_icon = icon_32 if File.exist?(icon_32)
+      plan_24 = File.join(plugin_dir, 'icons', 'mkg_plan_24.png')
+      plan_32 = File.join(plugin_dir, 'icons', 'mkg_plan_32.png')
+      cmd_plan.small_icon = plan_24 if File.exist?(plan_24)
+      cmd_plan.large_icon = plan_32 if File.exist?(plan_32)
 
       cmd_board = UI::Command.new('Kho Ván & Tem QR (.SKP)') { BridgeDialog.open_dialog(initial_tab: 'board') }
       cmd_board.tooltip = 'Đẩy tấm ván lên Kho Ván (kèm .SKP & tạo Tem QR in dán) hoặc kéo tấm ván từ Kho về SketchUp'
-      cmd_board.small_icon = icon_24 if File.exist?(icon_24)
-      cmd_board.large_icon = icon_32 if File.exist?(icon_32)
+      board_24 = File.join(plugin_dir, 'icons', 'mkg_board_24.png')
+      board_32 = File.join(plugin_dir, 'icons', 'mkg_board_32.png')
+      cmd_board.small_icon = board_24 if File.exist?(board_24)
+      cmd_board.large_icon = board_32 if File.exist?(board_32)
 
       cmd_help = UI::Command.new('Hướng dẫn hệ trục & Model') { show_guide_dialog }
       cmd_reload = UI::Command.new('Reload MKG Khảo Sát') { reload(show_toast: true) }
