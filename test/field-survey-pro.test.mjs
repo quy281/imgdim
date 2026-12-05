@@ -21,6 +21,14 @@ import {
     listPlanComponents,
     transformPlanComponent,
     snapComponentSharedWall,
+    wallInnerSpan,
+    wallInnerSegments,
+    wallMiterPolygon,
+    applyWallLength,
+    snapNodeDrag,
+    straightenWall,
+    wallOutwardNormal,
+    dist,
 } from '../src/lib/geometry.js';
 import { recomputeRooms, buildAutoCeilingLights, newPlanDoc } from '../src/lib/planModel.js';
 import {
@@ -227,6 +235,171 @@ test('Danh muc M&E va BOQ uoc tinh khoi luong + xuat CSV & HTML A4', () => {
     assert.ok(csv.includes('BẢNG DỰ TOÁN SƠ BỘ'));
     const html = buildBoqPrintHtml(doc, est, 'Du an Test');
     assert.ok(html.includes('Du an Test'));
+});
+
+test('wallInnerSpan & wallInnerSegments tinh chuan kich thuoc lot long o goc lom 90 va goc loi 270', () => {
+    // Hình chữ nhật 2731 x 4206 lọt lòng, tường dày 110 -> tim tường 2841 x 4316
+    const rect = recomputeRooms({
+        nodes: [
+            { id: 'r1', x: 0, y: 0 },
+            { id: 'r2', x: 2841, y: 0 },
+            { id: 'r3', x: 2841, y: 4316 },
+            { id: 'r4', x: 0, y: 4316 },
+        ],
+        walls: [
+            { id: 'top', a: 'r1', b: 'r2', thickness: 110, edited: true, openings: [{ id: 'op1', t: 0.5, width: 900, type: 'door' }] },
+            { id: 'right', a: 'r2', b: 'r3', thickness: 110, edited: true, openings: [] },
+            { id: 'bot', a: 'r3', b: 'r4', thickness: 110, edited: false, openings: [] },
+            { id: 'left', a: 'r4', b: 'r1', thickness: 110, edited: false, openings: [] },
+        ],
+        rooms: [],
+    });
+    const topW = rect.walls.find(w => w.id === 'top');
+    const topSpan = wallInnerSpan(rect, topW);
+    assert.equal(Math.round(topSpan.len), 2841);
+    assert.equal(Math.round(topSpan.trimA), 55);
+    assert.equal(Math.round(topSpan.trimB), 55);
+    assert.equal(Math.round(topSpan.innerLen), 2731);
+
+    const segs = wallInnerSegments(topW, topSpan);
+    assert.equal(segs.length, 3);
+    assert.equal(Math.round(segs[0].len + segs[1].len + segs[2].len), 2731);
+    assert.equal(Math.round(segs[0].edgeTrim), 55);
+
+    // Hình chữ L có 1 góc lồi 270 độ tại (2000, 2000): hai tường tiếp giáp tại góc lồi có trim = -55
+    const lPlan = recomputeRooms({
+        nodes: [
+            { id: 'l1', x: 0, y: 0 },
+            { id: 'l2', x: 4000, y: 0 },
+            { id: 'l3', x: 4000, y: 2000 },
+            { id: 'l4', x: 2000, y: 2000 },
+            { id: 'l5', x: 2000, y: 4000 },
+            { id: 'l6', x: 0, y: 4000 },
+        ],
+        walls: [
+            { id: 'lw1', a: 'l1', b: 'l2', thickness: 110, edited: false, openings: [] },
+            { id: 'lw2', a: 'l2', b: 'l3', thickness: 110, edited: false, openings: [] },
+            { id: 'lw3', a: 'l3', b: 'l4', thickness: 110, edited: false, openings: [] },
+            { id: 'lw4', a: 'l4', b: 'l5', thickness: 110, edited: false, openings: [] },
+            { id: 'lw5', a: 'l5', b: 'l6', thickness: 110, edited: false, openings: [] },
+            { id: 'lw6', a: 'l6', b: 'l1', thickness: 110, edited: false, openings: [] },
+        ],
+        rooms: [],
+    });
+    const lw3 = lPlan.walls.find(w => w.id === 'lw3');
+    const lw3Span = wallInnerSpan(lPlan, lw3);
+    assert.equal(Math.round(lw3Span.trimA), 55);   // tại l3 (góc lõm 90°)
+    assert.equal(Math.round(lw3Span.trimB), -55);  // tại l4 (góc lồi 270°)
+    assert.equal(Math.round(lw3Span.innerLen), 2000);
+});
+
+test('applyWallLength bao toan tuong da do (edited) va giu goc vuong khi keo dan tuong chua do', () => {
+    // Phòng chữ nhật khuyết góc dưới-trái kiểu phòng ngủ E-F-G-H:
+    // n1(0,0)->n2(2841,0)->n3(2841,4316)[edited=4316]->n4(0,4316)->n5(0,3000)[edited]->n6(200,3000)[E-F unedited]->n7(200,2300)->n8(0,2300)[H-G unedited]
+    const base = recomputeRooms({
+        nodes: [
+            { id: 'n1', x: 0, y: 0 },
+            { id: 'n2', x: 2841, y: 0 },
+            { id: 'n3', x: 2841, y: 4316 },
+            { id: 'n4', x: 0, y: 4316 },
+            { id: 'n5', x: 0, y: 3000 },
+            { id: 'n6', x: 200, y: 3000 },
+            { id: 'n7', x: 200, y: 2300 },
+            { id: 'n8', x: 0, y: 2300 },
+        ],
+        walls: [
+            { id: 'wTop', a: 'n1', b: 'n2', thickness: 110, edited: true, openings: [] },
+            { id: 'wRight', a: 'n2', b: 'n3', thickness: 110, edited: true, openings: [] },
+            { id: 'wBot', a: 'n3', b: 'n4', thickness: 110, edited: false, openings: [] },
+            { id: 'wLBot', a: 'n4', b: 'n5', thickness: 110, edited: false, openings: [] },
+            { id: 'wEF', a: 'n5', b: 'n6', thickness: 110, edited: false, openings: [] },
+            { id: 'wFG', a: 'n6', b: 'n7', thickness: 110, edited: false, openings: [] },
+            { id: 'wGH', a: 'n7', b: 'n8', thickness: 110, edited: false, openings: [] },
+            { id: 'wLTop', a: 'n8', b: 'n1', thickness: 110, edited: false, openings: [] },
+        ],
+        rooms: [],
+    });
+
+    // Chỉnh cạnh wEF từ 200 -> 300: cạnh vuông góc wFG phải giữ thẳng đứng (x_n6 === x_n7) và các cạnh edited không bị xô lệch
+    const { plan: next } = applyWallLength(base, 'wEF', 300);
+    const n2 = next.nodes.find(n => n.id === 'n2');
+    const n3 = next.nodes.find(n => n.id === 'n3');
+    const n5 = next.nodes.find(n => n.id === 'n5');
+    const n6 = next.nodes.find(n => n.id === 'n6');
+    const n7 = next.nodes.find(n => n.id === 'n7');
+    assert.equal(Math.round(dist(n5, n6)), 300);
+    assert.equal(Math.round(dist(n2, n3)), 4316, 'Tuong ben phai da do phai giu nguyen 4316');
+    assert.ok(Math.abs(n6.x - n7.x) < 1, `Canh wFG phai giu thang dung, lech ${Math.abs(n6.x - n7.x)}`);
+});
+
+test('snapNodeDrag uu tien dong thang truc X/Y dinh lan can va straightenWall keo thang tuong bi xien', () => {
+    const plan = {
+        nodes: [
+            { id: 'a', x: 0, y: 0 },
+            { id: 'b', x: 2841, y: 0 },
+            { id: 'c', x: 2868, y: 4206 }, // tường b-c bị xiên 27mm theo X
+            { id: 'd', x: 0, y: 4206 },
+        ],
+        walls: [
+            { id: 'w1', a: 'a', b: 'b', thickness: 110, edited: true, openings: [] },
+            { id: 'w2', a: 'b', b: 'c', thickness: 110, edited: false, openings: [] },
+            { id: 'w3', a: 'c', b: 'd', thickness: 110, edited: false, openings: [] },
+            { id: 'w4', a: 'd', b: 'a', thickness: 110, edited: true, openings: [] },
+        ],
+        rooms: [],
+    };
+
+    // Kéo node c (đang lệch tại 2868, 4206) gần b.x=2841 & d.y=4206 -> phải hít về (2841, 4206) thay vì bước lưới 100mm (2800, 4200)
+    const snapped = snapNodeDrag(plan, 'c', { x: 2848, y: 4215 }, { scale: 0.1, gridStep: 100, gridSnap: true });
+    assert.equal(snapped.x, 2841);
+    assert.equal(snapped.y, 4206);
+    assert.ok(snapped.guides.length >= 2, 'Phai tao 2 duong giong dong thang truc X va Y');
+
+    // Dóng thẳng tường b-c đang xiên: b thuộc w1(edited) nên kéo c về x = 2841
+    const aligned = straightenWall(plan, 'w2');
+    const bAfter = aligned.nodes.find(n => n.id === 'b');
+    const cAfter = aligned.nodes.find(n => n.id === 'c');
+    assert.equal(bAfter.x, 2841);
+    assert.equal(cAfter.x, 2841);
+});
+
+test('wallMiterPolygon tao da giac vat goc 6 dinh sac net khong tron o goc tuong', () => {
+    const rect = makeRectPlan();
+    for (const w of rect.walls) {
+        const poly = wallMiterPolygon(rect, w);
+        assert.equal(poly.length, 6, `Tuong ${w.id} phai co 6 dinh miter [a, aL, bL, b, bR, aR]`);
+    }
+});
+
+test('wallOutwardNormal huong ra ngoai khuyet U o phong lom khong bi dao nguoc vao trong phong', () => {
+    const uPlan = recomputeRooms({
+        nodes: [
+            { id: 'u1', x: 0, y: 0 }, { id: 'u2', x: 4000, y: 0 },
+            { id: 'u3', x: 4000, y: 3000 }, { id: 'u4', x: 2700, y: 3000 },
+            { id: 'u5', x: 2700, y: 2000 }, { id: 'u6', x: 1300, y: 2000 },
+            { id: 'u7', x: 1300, y: 3000 }, { id: 'u8', x: 0, y: 3000 },
+        ],
+        walls: [
+            { id: 'wu1', a: 'u1', b: 'u2', thickness: 110 },
+            { id: 'wu2', a: 'u2', b: 'u3', thickness: 110 },
+            { id: 'wu3', a: 'u3', b: 'u4', thickness: 110 },
+            { id: 'wu4', a: 'u4', b: 'u5', thickness: 110 },
+            { id: 'wu5', a: 'u5', b: 'u6', thickness: 110 },
+            { id: 'wu6', a: 'u6', b: 'u7', thickness: 110 },
+            { id: 'wu7', a: 'u7', b: 'u8', thickness: 110 },
+            { id: 'wu8', a: 'u8', b: 'u1', thickness: 110 },
+        ],
+        rooms: [],
+    });
+    // wu4 (phải hốc U) phải hướng sang TRÁI (nx = -1, vào hốc U, tránh nội thất phòng bên phải)
+    const nRightNotch = wallOutwardNormal(uPlan, uPlan.walls.find(w => w.id === 'wu4'));
+    assert.equal(Math.round(nRightNotch.nx), -1);
+    // wu6 (trái hốc U) phải hướng sang PHẢI (nx = +1, vào hốc U)
+    const nLeftNotch = wallOutwardNormal(uPlan, uPlan.walls.find(w => w.id === 'wu6'));
+    assert.equal(Math.round(nLeftNotch.nx), 1);
+    // wu5 (đỉnh hốc U) phải hướng XUỐNG (ny = +1, vào hốc U)
+    const nTopNotch = wallOutwardNormal(uPlan, uPlan.walls.find(w => w.id === 'wu5'));
+    assert.equal(Math.round(nTopNotch.ny), 1);
 });
 
 console.log(`\n===== FIELD SURVEY PRO TEST: ${passed} pass, 0 fail =====`);

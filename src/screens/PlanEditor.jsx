@@ -40,7 +40,7 @@ import {
     applyOpeningVertical, applyCeilingHeight,
     columnTargetAt, columnSizeFromDrag, insertCornerColumn, insertWallColumn, resolveColumnTarget,
     columnParts, resizeColumn, removeColumn, COLUMN_DEFAULT,
-    computeNodeLabels,
+    computeNodeLabels, snapNodeDrag, straightenWall, wallInnerSpan,
 } from '../lib/geometry';
 import { subscribeLaser, getBufferedLaserReading } from '../lib/bluetoothLaser';
 import StairSectionModal from '../plan/StairSectionModal';
@@ -87,6 +87,7 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
     const [sel, setSel] = useState(null); // {kind:'wall'|'opening'|'note'|'furniture'|'column', id, wallId?}
     const [furnEditId, setFurnEditId] = useState(null); // id món nội thất đang bật chế độ Scale 4 chiều
     const [snapGuides, setSnapGuides] = useState([]); // đường gióng magnet trực quan khi đang kéo
+    const [nodeDragGuides, setNodeDragGuides] = useState([]); // đường gióng dóng thẳng khi kéo góc tường
     const [view, setView] = useState(doc.view || null);
     const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
     const [numpad, setNumpad] = useState(null);
@@ -367,18 +368,29 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         const tol = 24 / (view?.scale || 1);
         const near = findNearbyNode(docRef.current.plan.nodes, worldPt, tol);
         if (near) return { nodeId: near.id, x: near.x, y: near.y };
-        let pt = worldPt;
-        if (s.gridSnap !== false) pt = snapToGrid(pt, s.gridMinor || 100);
+        // Ưu tiên dóng thẳng theo các đỉnh hiện có trước khi bắt lưới thô
+        const aligned = snapNodeDrag(docRef.current.plan, null, worldPt, {
+            scale: view?.scale || 0.1,
+            gridStep: s.gridMinor || 100,
+            gridSnap: s.gridSnap !== false,
+        });
+        let pt = { x: aligned.x, y: aligned.y };
         if (anchorPt && s.ortho !== false) pt = snapOrtho(anchorPt, pt);
         return { nodeId: null, x: pt.x, y: pt.y };
     };
 
-    const snapFn = (pt) => {
+    const snapFn = (pt, nodeId = null) => {
         const s = docRef.current.settings || {};
-        return s.gridSnap !== false ? snapToGrid(pt, s.gridMinor || 100) : pt;
+        const res = snapNodeDrag(docRef.current.plan, nodeId, pt, {
+            scale: view?.scale || 0.1,
+            gridStep: s.gridMinor || 100,
+            gridSnap: s.gridSnap !== false,
+        });
+        if (nodeId) setNodeDragGuides(res.guides || []);
+        return { x: res.x, y: res.y };
     };
 
-    // ===== NumPad for wall dimension =====
+    // ===== NumPad for wall dimension (mặc định đo Lọt Lòng mặt trong tường) =====
     const openWallNumPad = (wallId, planArg, isAuto) => {
         const plan = planArg || docRef.current.plan;
         const wall = plan.walls.find(w => w.id === wallId);
@@ -386,19 +398,29 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         const a = plan.nodes.find(n => n.id === wall.a);
         const b = plan.nodes.find(n => n.id === wall.b);
         if (!a || !b) return;
-        const cur = Math.round(dist(a, b));
+        const span = wallInnerSpan(plan, wall);
+        const curInner = Math.max(1, Math.round(span.innerLen));
+        const trimOffset = span.trimA + span.trimB;
+        const trimNote = Math.abs(trimOffset) >= 1
+            ? ` (tâm tường ~${Math.round(curInner + trimOffset)} mm)`
+            : '';
         setNumpad({
-            title: isAuto ? 'Số đo laser — tường đầu tiên' : 'Chiều dài tường',
-            initial: cur,
-            hint: !plan.calibrated ? 'Lần nhập đầu tiên: toàn bộ hình sẽ scale theo tỉ lệ này' : null,
+            title: isAuto ? 'Số đo laser — tường đầu tiên (lọt lòng)' : 'Chiều dài lọt lòng',
+            initial: curInner,
+            hint: !plan.calibrated
+                ? `Lần nhập đầu tiên: nhập kích thước lọt lòng${trimNote} — toàn bộ hình sẽ scale theo tỉ lệ này`
+                : `Đang nhập kích thước lọt lòng mặt trong tường${trimNote}`,
             onOK: (val) => {
                 const p = docRef.current.plan;
+                const liveWall = p.walls.find(w => w.id === wallId);
+                const liveSpan = liveWall ? wallInnerSpan(p, liveWall) : span;
+                const targetCenter = Math.max(80, Math.round(val + liveSpan.trimA + liveSpan.trimB));
                 if (!p.calibrated) {
-                    const { plan: scaled } = scaleAllWalls(p, wallId, val);
+                    const { plan: scaled } = scaleAllWalls(p, wallId, targetCenter);
                     commit(recomputeRooms(scaled), undefined);
-                    toast('Đã hiệu chỉnh tỉ lệ toàn mặt bằng', 'ok');
+                    toast('Đã hiệu chỉnh tỉ lệ toàn mặt bằng (lọt lòng)', 'ok');
                 } else {
-                    const { plan: resized, warning } = applyWallLength(p, wallId, val);
+                    const { plan: resized, warning } = applyWallLength(p, wallId, targetCenter);
                     commit(recomputeRooms(resized), undefined);
                     if (warning) toast(warning);
                 }
@@ -406,7 +428,7 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         });
     };
 
-    const openSegmentNumPad = (wallId, segIdx, curLen) => {
+    const openSegmentNumPad = (wallId, segIdx, curLen, edgeTrim = 0) => {
         const plan = docRef.current.plan;
         const wall = plan.walls.find(w => w.id === wallId);
         if (!wall) return;
@@ -418,14 +440,15 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         const locks = wall.segLocks || {};
         const hasOtherUnlocked = chain.some(s => s.kind === 'seg' && s.idx !== segIdx && !locks[s.idx]);
         setNumpad({
-            title: 'Cạnh tường',
+            title: 'Cạnh tường (lọt lòng)',
             initial: curLen,
             hint: hasOtherUnlocked
-                ? 'Nhập 1 cạnh: giữ nguyên rộng cửa, tự dồn cửa sang phần cạnh còn lại'
+                ? 'Nhập 1 cạnh (tính từ góc trong): giữ nguyên rộng cửa, tự dồn sang cạnh còn lại'
                 : 'Đã khoá cạnh kia: tự dồn lại kích thước cửa để khớp tổng tường',
             onOK: (val) => {
                 const p = docRef.current.plan;
-                const { plan: next, warning } = applySegmentLength(p, wallId, segIdx, val);
+                const targetSegCenter = Math.max(10, Math.round(val + edgeTrim));
+                const { plan: next, warning } = applySegmentLength(p, wallId, segIdx, targetSegCenter);
                 if (next !== p) commit(recomputeRooms(next), undefined);
                 if (warning) toast(warning, 'err');
             },
@@ -488,13 +511,18 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         setSeqState({ wallIds, index: safeIdx });
         const labels = computeNodeLabels(plan);
         const wallName = `${labels.get(wall.a) || '?'}–${labels.get(wall.b) || '?'}`;
-        const cur = Math.round(dist(a, b));
+        const span = wallInnerSpan(plan, wall);
+        const curInner = Math.max(1, Math.round(span.innerLen));
+        const trimOffset = span.trimA + span.trimB;
+        const trimNote = Math.abs(trimOffset) >= 1
+            ? ` (tâm ~${Math.round(curInner + trimOffset)})`
+            : '';
         setNumpad({
-            title: `Đo tường ${wallName}`,
-            initial: cur,
+            title: `Đo lọt lòng ${wallName}`,
+            initial: curInner,
             hint: !plan.calibrated
-                ? 'Lần nhập đầu tiên: toàn bộ hình sẽ scale theo tỉ lệ này'
-                : 'Đo mặt trong góc tới góc · bắn Laser để tự nhảy sang tường kế tiếp',
+                ? `Lần nhập đầu tiên (lọt lòng${trimNote}): toàn bộ hình sẽ scale theo tỉ lệ này`
+                : `Đo mặt trong góc tới góc${trimNote} · bắn Laser để tự nhảy sang tường kế tiếp`,
             autoSubmitOnLaser: true,
             keepOpenOnSeq: true,
             seqInfo: {
@@ -506,14 +534,17 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
             },
             onOK: (val) => {
                 const p = docRef.current.plan;
+                const liveWall = p.walls.find(w => w.id === wallId);
+                const liveSpan = liveWall ? wallInnerSpan(p, liveWall) : span;
+                const targetCenter = Math.max(80, Math.round(val + liveSpan.trimA + liveSpan.trimB));
                 let updatedPlan;
                 if (!p.calibrated) {
-                    const { plan: scaled } = scaleAllWalls(p, wallId, val);
+                    const { plan: scaled } = scaleAllWalls(p, wallId, targetCenter);
                     updatedPlan = recomputeRooms(scaled);
                     commit(updatedPlan, undefined);
-                    toast('Đã hiệu chỉnh tỉ lệ toàn mặt bằng', 'ok');
+                    toast('Đã hiệu chỉnh tỉ lệ toàn mặt bằng (lọt lòng)', 'ok');
                 } else {
-                    const { plan: resized, warning } = applyWallLength(p, wallId, val);
+                    const { plan: resized, warning } = applyWallLength(p, wallId, targetCenter);
                     updatedPlan = recomputeRooms(resized);
                     commit(updatedPlan, undefined);
                     if (warning) toast(warning);
@@ -918,8 +949,12 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
 
     const onNodeDrag = (nodeId, pos, commitFlag) => {
         const p = moveNode(docRef.current.plan, nodeId, pos);
-        if (commitFlag) commit(recomputeRooms(p), undefined);
-        else onChange({ ...docRef.current, plan: p });
+        if (commitFlag) {
+            setNodeDragGuides([]);
+            commit(recomputeRooms(p), undefined);
+        } else {
+            onChange({ ...docRef.current, plan: p });
+        }
     };
 
     const toggleNoteItem = (noteId, itemId) => {
@@ -1297,6 +1332,7 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                                 dimLevel={dimLevel}
                                 activeSeqWallId={activeSeqWallId}
                                 activeNodeId={activeNodeId}
+                                dragGuides={nodeDragGuides}
                                 onWallTap={onWallTap}
                                 onLabelTap={(id) => openWallNumPad(id)}
                                 onOpeningTap={onOpeningTap}
@@ -1354,11 +1390,25 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                 {sel?.kind === 'wall' && mode === 'select' && (() => {
                     const selW = doc.plan.walls.find(w => w.id === sel.id);
                     const hasSegLocks = !!(selW?.segLocks && Object.keys(selW.segLocks).length > 0);
+                    const na = selW ? doc.plan.nodes.find(n => n.id === selW.a) : null;
+                    const nb = selW ? doc.plan.nodes.find(n => n.id === selW.b) : null;
+                    const isCrooked = !!(na && nb && Math.abs(na.x - nb.x) > 1 && Math.abs(na.y - nb.y) > 1);
                     return (
                         <div className="float-bar">
                             <button className="fb-btn" style={{ color: 'var(--blue)' }} onClick={() => openWallNumPad(sel.id)}>
                                 <Ruler size={16} /> Sửa KT
                             </button>
+                            {isCrooked && (
+                                <>
+                                    <div className="fb-sep" />
+                                    <button className="fb-btn" style={{ color: '#059669' }} onClick={() => {
+                                        commit(recomputeRooms(straightenWall(docRef.current.plan, sel.id)), undefined);
+                                        toast('Đã nắn thẳng tường theo trục X/Y', 'ok');
+                                    }}>
+                                        Dóng thẳng
+                                    </button>
+                                </>
+                            )}
                             {hasSegLocks && (
                                 <>
                                     <div className="fb-sep" />

@@ -77,12 +77,33 @@ export function bfsReachable(walls, fromNodeId, excludeWallId) {
     return seen;
 }
 
+function buildConstraintComponent(walls, nodeById, seedId, excludeWallId, isRigidEdgeFn) {
+    const seen = new Set([seedId]);
+    const queue = [seedId];
+    while (queue.length) {
+        const cur = queue.shift();
+        for (const w of walls) {
+            if (w.id === excludeWallId) continue;
+            if (w.a !== cur && w.b !== cur) continue;
+            const other = w.a === cur ? w.b : w.a;
+            if (seen.has(other)) continue;
+            const na = nodeById.get(w.a);
+            const nb = nodeById.get(w.b);
+            if (!na || !nb) continue;
+            if (isRigidEdgeFn(w, na, nb)) {
+                seen.add(other);
+                queue.push(other);
+            }
+        }
+    }
+    return seen;
+}
+
 /**
- * Resize wall to real length L (mm) and propagate.
- * CASE 1 (tree edge): translate everything on the far side of the wall.
- * CASE 2 (axis-aligned wall inside a loop): "axis stretch" — translate every node of the
- *   component lying at/beyond node b along the wall direction, so opposite walls follow.
- * CASE 3 (diagonal wall inside a loop): only node b moves; neighbors change length.
+ * Sửa chiều dài tường `wallId` về đúng `L` mm:
+ *  - Tường đã chỉnh số (`edited: true`) giữ nguyên kích thước.
+ *  - Tường chưa đo (`!edited`, hiển thị `≈`) tự co giãn bù sai số.
+ *  - Ưu tiên dóng thẳng: giữ tường vuông góc đi theo cả cụm thẳng hàng (tránh xiên chéo góc kề).
  */
 export function applyWallLength(plan, wallId, L) {
     const wall = plan.walls.find(w => w.id === wallId);
@@ -93,58 +114,281 @@ export function applyWallLength(plan, wallId, L) {
     if (!a || !b) return { plan, warning: null };
     const len = dist(a, b);
     if (len <= 0 || L <= 0) return { plan, warning: null };
+
     // Tường không được co ngắn hơn tổng bề rộng cửa đang có
     const opsSum = (wall.openings || []).reduce((s, op) => s + op.width, 0);
     if (opsSum > 0 && L < opsSum) {
         return { plan, warning: `Tường phải dài hơn tổng bề rộng cửa (${Math.round(opsSum)}mm)` };
     }
-    const ux = (b.x - a.x) / len;
-    const uy = (b.y - a.y) / len;
-    const dl = L - len;
-    if (Math.abs(dl) < 0.001) return { plan, warning: null };
-    const delta = { x: ux * dl, y: uy * dl };
 
-    const reach = bfsReachable(plan.walls, wall.b, wall.id);
-    let moved;
+    const rawUx = (b.x - a.x) / len;
+    const rawUy = (b.y - a.y) / len;
+    // Cho phép tường lệch nhẹ (<= ~7°) vẫn được xử lý như tường thẳng trục (ưu tiên dóng thẳng)
+    const AXIS_SLOP = 0.125;
+    const nearH = Math.abs(rawUy) <= AXIS_SLOP && Math.abs(rawUx) >= 0.5;
+    const nearV = Math.abs(rawUx) <= AXIS_SLOP && Math.abs(rawUy) >= 0.5;
+
     let warning = null;
-    if (!reach.has(wall.a)) {
-        moved = reach;
-    } else {
-        const isH = Math.abs(uy) < 1e-6;
-        const isV = Math.abs(ux) < 1e-6;
-        if (isH || isV) {
-            const comp = bfsReachable(plan.walls, wall.a, null);
-            const axis = isH ? 'x' : 'y';
-            const dirSign = isH ? Math.sign(ux) : Math.sign(uy);
-            const bCoord = b[axis];
-            const EPS = 0.5; // mm
-            moved = new Set();
-            for (const id of comp) {
-                const n = nodeById.get(id);
-                if (n && (n[axis] - bCoord) * dirSign >= -EPS) moved.add(id);
-            }
-            // Respect edited walls: don't split an edited wall by moving only one of its endpoints.
-            // If exactly one endpoint of an edited wall is in moved, pull it out (lock it).
-            // Iterate until stable — removing one node can expose another edited wall violation.
-            let stable = false;
-            while (!stable) {
-                stable = true;
-                for (const w of plan.walls) {
-                    if (!w.edited || w.id === wallId) continue;
-                    const aIn = moved.has(w.a);
-                    const bIn = moved.has(w.b);
-                    if (aIn && !bIn) { moved.delete(w.a); stable = false; break; }
-                    if (bIn && !aIn) { moved.delete(w.b); stable = false; break; }
-                }
+
+    if (nearH || nearV) {
+        const axis = nearH ? 'x' : 'y';
+        const crossAxis = nearH ? 'y' : 'x';
+        const dirSign = nearH ? (rawUx >= 0 ? 1 : -1) : (rawUy >= 0 ? 1 : -1);
+        const curAxisSpan = dirSign * (b[axis] - a[axis]);
+        const dl = L - curAxisSpan;
+        const offAxisErr = a[crossAxis] - b[crossAxis];
+
+        const perpTol = (na, nb) => Math.max(8, Math.abs(nb[axis] - na[axis]) === 0 ? 8 : Math.abs(nb[crossAxis] - na[crossAxis]) * 0.12);
+
+        // Thanh cứng theo trục đo: mọi cạnh vuông góc (giữ thẳng) + mọi cạnh đã chỉnh số (giữ đúng số đo)
+        const isRigidWithStraight = (w, na, nb) => {
+            if (w.edited) return true;
+            const dMain = Math.abs(nb[axis] - na[axis]);
+            const dCross = Math.abs(nb[crossAxis] - na[crossAxis]);
+            return dCross >= 10 && dMain <= Math.max(8, dCross * 0.12);
+        };
+        // Fallback nếu vòng quá ràng buộc: ưu tiên giữ đúng mọi cạnh đã đo (`edited`) + cạnh vuông góc trực tiếp của b
+        const isRigidEditedOnly = (w) => !!w.edited;
+
+        let compA = buildConstraintComponent(plan.walls, nodeById, wall.a, wall.id, isRigidWithStraight);
+        let compB = buildConstraintComponent(plan.walls, nodeById, wall.b, wall.id, isRigidWithStraight);
+
+        let moveNodes = null;
+        let moveSign = 1; // +1 = dịch compB theo +dl, -1 = dịch compA theo -dl
+
+        if (!compB.has(wall.a)) {
+            // Cả 2 cụm tách nhau qua các tường song song chưa đo (≈)
+            const editedTouching = (set) => plan.walls.reduce((cnt, w) => (
+                w.id !== wall.id && w.edited && (set.has(w.a) || set.has(w.b)) ? cnt + 1 : cnt
+            ), 0);
+            const reachB = bfsReachable(plan.walls, wall.b, wall.id);
+            if (!reachB.has(wall.a)) {
+                moveNodes = reachB;
+                moveSign = 1;
+            } else if (editedTouching(compA) > editedTouching(compB)) {
+                // Giữ phía có nhiều cạnh đã đo cố định hơn, co giãn phía ít ràng buộc (≈)
+                moveNodes = compB;
+                moveSign = 1;
+            } else if (editedTouching(compB) > editedTouching(compA)) {
+                moveNodes = compA;
+                moveSign = -1;
+            } else {
+                moveNodes = compB;
+                moveSign = 1;
             }
         } else {
-            moved = new Set([wall.b]);
-            warning = 'Tường nằm trong vòng khép kín và không thẳng trục — kích thước các tường kề sẽ thay đổi theo.';
+            // Vòng khép kín toàn cạnh đã đo hoặc vuông góc: thả cạnh vuông góc chưa đo xa để bảo toàn các cạnh đã đo (`edited`)
+            compA = buildConstraintComponent(plan.walls, nodeById, wall.a, wall.id, isRigidEditedOnly);
+            compB = buildConstraintComponent(plan.walls, nodeById, wall.b, wall.id, isRigidEditedOnly);
+            if (!compB.has(wall.a)) {
+                // Giữ thêm các đỉnh nối qua tường vuông góc trực tiếp của nút dịch chuyển (nếu không chạm `compA`) để cạnh kề vẫn thẳng
+                const targetSet = new Set(compB);
+                for (const w of plan.walls) {
+                    if (w.id === wall.id) continue;
+                    const na = nodeById.get(w.a), nb = nodeById.get(w.b);
+                    if (!na || !nb) continue;
+                    const isPerp = Math.abs(nb[axis] - na[axis]) <= Math.max(8, Math.abs(nb[crossAxis] - na[crossAxis]) * 0.12);
+                    if (!isPerp) continue;
+                    if (targetSet.has(w.a) && !compA.has(w.b)) targetSet.add(w.b);
+                    if (targetSet.has(w.b) && !compA.has(w.a)) targetSet.add(w.a);
+                }
+                moveNodes = targetSet;
+                moveSign = 1;
+            } else {
+                // Toàn bộ chu tuyến đều là cạnh đã đo -> cảnh báo xung đột nhẹ và kéo riêng đầu b + cạnh vuông góc chưa đo
+                moveNodes = new Set([wall.b]);
+                for (const w of plan.walls) {
+                    if (w.id === wall.id || w.edited) continue;
+                    const other = w.a === wall.b ? w.b : (w.b === wall.b ? w.a : null);
+                    if (!other || other === wall.a) continue;
+                    const na = nodeById.get(w.a), nb = nodeById.get(w.b);
+                    if (na && nb && Math.abs(nb[axis] - na[axis]) <= Math.max(8, Math.abs(nb[crossAxis] - na[crossAxis]) * 0.12)) {
+                        moveNodes.add(other);
+                    }
+                }
+                moveSign = 1;
+                warning = 'Các tường song song đều đã nhập số đo — kích thước cạnh kề tự co giãn theo.';
+            }
         }
+
+        const shiftMain = moveSign * dirSign * dl;
+        // Nếu chính bức tường này đang hơi lệch trục (<= 7°), dóng thẳng trục còn lại về đúng mặt bằng nếu phía dịch chuyển không kéo đứt tường đã đo
+        let shiftCrossNodes = null;
+        if (Math.abs(offAxisErr) > 0.2) {
+            const crossComp = buildConstraintComponent(plan.walls, nodeById, moveSign === 1 ? wall.b : wall.a, wall.id, (w, na, nb) => {
+                if (w.edited) return true;
+                const dMain = Math.abs(nb[axis] - na[axis]);
+                const dCross = Math.abs(nb[crossAxis] - na[crossAxis]);
+                return dMain >= 10 && dCross <= Math.max(8, dMain * 0.12);
+            });
+            const anchorSide = moveSign === 1 ? wall.a : wall.b;
+            if (!crossComp.has(anchorSide)) {
+                shiftCrossNodes = crossComp;
+            }
+        }
+
+        const newNodes = plan.nodes.map(n => {
+            let nextX = n.x;
+            let nextY = n.y;
+            if (moveNodes.has(n.id)) {
+                if (axis === 'x') nextX += shiftMain;
+                else nextY += shiftMain;
+            }
+            if (shiftCrossNodes && shiftCrossNodes.has(n.id)) {
+                const crossDelta = moveSign === 1 ? offAxisErr : -offAxisErr;
+                if (crossAxis === 'x') nextX += crossDelta;
+                else nextY += crossDelta;
+            }
+            return (nextX !== n.x || nextY !== n.y)
+                ? { ...n, x: Math.round(nextX * 10) / 10, y: Math.round(nextY * 10) / 10 }
+                : n;
+        });
+        const newWalls = plan.walls.map(w => w.id === wallId ? { ...w, edited: true } : w);
+        return { plan: { ...plan, nodes: newNodes, walls: newWalls }, warning };
+    }
+
+    // Tường chéo góc (> 7°) giữ nguyên hướng tường đang có
+    const dl = L - len;
+    if (Math.abs(dl) < 0.001) return { plan, warning: null };
+    const delta = { x: rawUx * dl, y: rawUy * dl };
+    const reach = bfsReachable(plan.walls, wall.b, wall.id);
+    const moved = !reach.has(wall.a) ? reach : new Set([wall.b]);
+    if (reach.has(wall.a)) {
+        warning = 'Tường nằm chéo góc trong vòng khép kín — các tường kề sẽ tự thay đổi theo.';
     }
     const newNodes = plan.nodes.map(n => moved.has(n.id) ? { ...n, x: n.x + delta.x, y: n.y + delta.y } : n);
     const newWalls = plan.walls.map(w => w.id === wallId ? { ...w, edited: true } : w);
     return { plan: { ...plan, nodes: newNodes, walls: newWalls }, warning };
+}
+
+/**
+ * Snap toạ độ khi kéo đỉnh góc `nodeId`:
+ *  1) Ưu tiên dóng thẳng trục X/Y với đỉnh kề trực tiếp (để tường nối không bị xiên).
+ *  2) Tiếp theo dóng thẳng với mọi đỉnh khác trên mặt bằng.
+ *  3) Chỉ rơi về bắt lưới trên trục CHƯA dóng thẳng — tránh làm méo tường có số đo lẻ (VD 300, 4206).
+ * Trả về { x, y, guides } để vẽ đường gióng thẳng khi kéo.
+ */
+export function snapNodeDrag(plan, nodeId, rawPt, { scale = 0.1, gridStep = 100, gridSnap = true } = {}) {
+    const nodes = plan?.nodes || [];
+    const walls = plan?.walls || [];
+    const neighborIds = new Set();
+    for (const w of walls) {
+        if (w.a === nodeId) neighborIds.add(w.b);
+        else if (w.b === nodeId) neighborIds.add(w.a);
+    }
+
+    const neighborTol = Math.max(120, 22 / Math.max(scale, 0.02));
+    const otherTol = Math.max(80, 14 / Math.max(scale, 0.02));
+
+    let bestX = null;
+    let bestXDist = Infinity;
+    let bestXNode = null;
+    let bestY = null;
+    let bestYDist = Infinity;
+    let bestYNode = null;
+
+    // Ưu tiên 1: dóng thẳng với các đỉnh nối trực tiếp qua tường
+    for (const n of nodes) {
+        if (n.id === nodeId) continue;
+        const isNeigh = neighborIds.has(n.id);
+        const tol = isNeigh ? neighborTol : otherTol;
+        const dx = Math.abs(rawPt.x - n.x);
+        const dy = Math.abs(rawPt.y - n.y);
+        // Trọng số ưu tiên đỉnh kề (giảm 0.35x khoảng cách) so với đỉnh xa
+        const wx = isNeigh ? dx * 0.35 : dx + 5;
+        const wy = isNeigh ? dy * 0.35 : dy + 5;
+        if (dx <= tol && wx < bestXDist) {
+            bestXDist = wx;
+            bestX = n.x;
+            bestXNode = n;
+        }
+        if (dy <= tol && wy < bestYDist) {
+            bestYDist = wy;
+            bestY = n.y;
+            bestYNode = n;
+        }
+    }
+
+    const finalX = bestX !== null
+        ? bestX
+        : (gridSnap ? Math.round(rawPt.x / gridStep) * gridStep : Math.round(rawPt.x));
+    const finalY = bestY !== null
+        ? bestY
+        : (gridSnap ? Math.round(rawPt.y / gridStep) * gridStep : Math.round(rawPt.y));
+
+    const guides = [];
+    if (bestX !== null && bestXNode) {
+        guides.push({ axis: 'x', x1: bestX, y1: finalY, x2: bestX, y2: bestXNode.y });
+    }
+    if (bestY !== null && bestYNode) {
+        guides.push({ axis: 'y', x1: finalX, y1: bestY, x2: bestYNode.x, y2: bestY });
+    }
+    return { x: finalX, y: finalY, guides };
+}
+
+/**
+ * Nắn thẳng một bức tường hoặc tất cả tường gần vuông góc (<= maxDeg°) trong mặt bằng
+ * mà vẫn tôn trọng tối đa các tường đã nhập số đo (`edited: true`).
+ */
+export function straightenWall(plan, wallId) {
+    const wall = (plan?.walls || []).find(w => w.id === wallId);
+    if (!wall) return plan;
+    const nodeById = new Map((plan.nodes || []).map(n => [n.id, n]));
+    const a = nodeById.get(wall.a);
+    const b = nodeById.get(wall.b);
+    if (!a || !b) return plan;
+    const L = Math.round(dist(a, b));
+    if (L <= 0) return plan;
+    const dx = Math.abs(b.x - a.x);
+    const dy = Math.abs(b.y - a.y);
+    const axis = dx >= dy ? 'x' : 'y';
+    const crossAxis = axis === 'x' ? 'y' : 'x';
+    const crossErrFromBToA = a[crossAxis] - b[crossAxis];
+    if (Math.abs(crossErrFromBToA) < 0.5) return plan;
+
+    const isCrossRigid = (w, na, nb) => {
+        if (w.edited) return true;
+        const dMain = Math.abs(nb[axis] - na[axis]);
+        const dCross = Math.abs(nb[crossAxis] - na[crossAxis]);
+        return dMain >= 10 && dCross <= Math.max(8, dMain * 0.12);
+    };
+    const reachA = buildConstraintComponent(plan.walls, nodeById, wall.a, wall.id, isCrossRigid);
+    const reachB = buildConstraintComponent(plan.walls, nodeById, wall.b, wall.id, isCrossRigid);
+
+    let moveNodes = null;
+    let deltaCross = crossErrFromBToA;
+
+    if (!reachA.has(wall.b) && !reachB.has(wall.a)) {
+        const editedCount = (set) => plan.walls.reduce((cnt, w) => (
+            w.id !== wall.id && w.edited && (set.has(w.a) || set.has(w.b)) ? cnt + 1 : cnt
+        ), 0);
+        if (editedCount(reachB) > editedCount(reachA)) {
+            moveNodes = reachA;
+            deltaCross = -crossErrFromBToA;
+        } else {
+            moveNodes = reachB;
+            deltaCross = crossErrFromBToA;
+        }
+    } else {
+        // Nếu bị liên kết vòng, ưu tiên giữ đầu nào nối tường `edited`
+        const hasEditedA = plan.walls.some(w => w.id !== wall.id && w.edited && (w.a === wall.a || w.b === wall.a));
+        const hasEditedB = plan.walls.some(w => w.id !== wall.id && w.edited && (w.a === wall.b || w.b === wall.b));
+        if (hasEditedB && !hasEditedA) {
+            moveNodes = new Set([wall.a]);
+            deltaCross = -crossErrFromBToA;
+        } else {
+            moveNodes = new Set([wall.b]);
+            deltaCross = crossErrFromBToA;
+        }
+    }
+
+    const newNodes = plan.nodes.map(n => {
+        if (!moveNodes.has(n.id)) return n;
+        return crossAxis === 'y'
+            ? { ...n, y: Math.round((n.y + deltaCross) * 10) / 10 }
+            : { ...n, x: Math.round((n.x + deltaCross) * 10) / 10 };
+    });
+    return { ...plan, nodes: newNodes };
 }
 
 // ===== Segment dimensions: đoạn tường xen kẽ cửa =====
@@ -437,11 +681,35 @@ export function wallOutwardNormal(plan, wall) {
     };
 
     const containingRooms = (plan?.rooms || []).filter(hasWallEdge);
-    if (containingRooms.length === 1 && Number.isFinite(containingRooms[0].cx) && Number.isFinite(containingRooms[0].cy)) {
+    if (containingRooms.length === 1) {
         const r = containingRooms[0];
-        if ((mx - r.cx) * nx + (my - r.cy) * ny < 0) {
-            nx = -nx;
-            ny = -ny;
+        const rIds = r.nodeIds || [];
+        const rPts = rIds.map(id => nodeById.get(id)).filter(Boolean);
+        let matched = false;
+        if (rPts.length >= 3) {
+            const areaSign = shoelaceArea(rPts) >= 0 ? 1 : -1;
+            for (let i = 0; i < rIds.length; i++) {
+                const u = rIds[i], v = rIds[(i + 1) % rIds.length];
+                if ((u === wall.a && v === wall.b) || (u === wall.b && v === wall.a)) {
+                    const pu = nodeById.get(u), pv = nodeById.get(v);
+                    const l = pu && pv ? dist(pu, pv) : 0;
+                    if (l > 0) {
+                        const dx = (pv.x - pu.x) / l;
+                        const dy = (pv.y - pu.y) / l;
+                        // Ngược dấu edgeInNormal để luôn hướng RA NGOÀI phòng kể cả với phòng chữ L / chữ U lõm
+                        nx = areaSign * dy;
+                        ny = -areaSign * dx;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!matched && Number.isFinite(r.cx) && Number.isFinite(r.cy)) {
+            if ((mx - r.cx) * nx + (my - r.cy) * ny < 0) {
+                nx = -nx;
+                ny = -ny;
+            }
         }
     } else if (containingRooms.length === 0 && nodes.length >= 3) {
         const cx = nodes.reduce((s, n) => s + n.x, 0) / nodes.length;
@@ -452,6 +720,262 @@ export function wallOutwardNormal(plan, wall) {
         }
     }
     return { nx, ny, ux, uy, a, b, len };
+}
+
+function intersectRay2D(p1, d1, p2, d2) {
+    const det = d1.x * d2.y - d1.y * d2.x;
+    if (Math.abs(det) < 0.05) return null;
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const t = (dx * d2.y - dy * d2.x) / det;
+    return { x: p1.x + t * d1.x, y: p1.y + t * d1.y };
+}
+
+function findWallBetween(walls, u, v) {
+    return (walls || []).find(w => (w.a === u && w.b === v) || (w.a === v && w.b === u)) || null;
+}
+
+/**
+ * Tính thông số LỌT LÒNG (mặt trong tường) & góc cắt chuẩn (miter) tại 2 đầu tường:
+ *  - Trong phòng khép kín, tự động trừ/cộng phần giao với tường kề tại góc lõm (90°) hoặc góc lồi (270°).
+ *  - Nếu tường rời chưa khép phòng -> trim = 0 (innerLen = len tim tường).
+ */
+export function wallInnerSpan(plan, wall) {
+    const out = wallOutwardNormal(plan, wall);
+    const { nx, ny, ux, uy, a, b, len } = out;
+    if (!a || !b || len <= 0) {
+        return { ...out, innerLen: 0, trimA: 0, trimB: 0, pInnerA: a, pInnerB: b, hasRoom: false };
+    }
+    const halfT = (wall.thickness || 110) / 2;
+    const nodes = plan?.nodes || [];
+    const walls = plan?.walls || [];
+    const nodeById = new Map(nodes.map(n => [n.id, n]));
+
+    const hasWallEdge = (room) => {
+        const ids = room?.nodeIds || [];
+        for (let i = 0; i < ids.length; i++) {
+            const u = ids[i], v = ids[(i + 1) % ids.length];
+            if ((u === wall.a && v === wall.b) || (u === wall.b && v === wall.a)) return true;
+        }
+        return false;
+    };
+    const containing = (plan?.rooms || []).filter(hasWallEdge);
+    if (!containing.length) {
+        const pInnerA = { x: a.x - nx * halfT, y: a.y - ny * halfT };
+        const pInnerB = { x: b.x - nx * halfT, y: b.y - ny * halfT };
+        return { ...out, innerLen: len, trimA: 0, trimB: 0, pInnerA, pInnerB, hasRoom: false };
+    }
+
+    // Ưu tiên phòng nằm ở phía mặt trong (-nx, -ny)
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    let room = containing[0];
+    if (containing.length >= 2) {
+        const inwardRoom = containing.find(r => Number.isFinite(r.cx) && (r.cx - mx) * (-nx) + (r.cy - my) * (-ny) > 0);
+        if (inwardRoom) room = inwardRoom;
+    }
+
+    const rIds = room.nodeIds || [];
+    const rPts = rIds.map(id => nodeById.get(id)).filter(Boolean);
+    const areaSign = rPts.length >= 3 && shoelaceArea(rPts) >= 0 ? 1 : -1;
+
+    // Tìm cạnh wall trong chu tuyến phòng R (xác định node prev của A và node next của B theo đúng vòng)
+    let edgeIdx = -1;
+    let sameDir = true;
+    for (let i = 0; i < rIds.length; i++) {
+        const u = rIds[i], v = rIds[(i + 1) % rIds.length];
+        if (u === wall.a && v === wall.b) { edgeIdx = i; sameDir = true; break; }
+        if (u === wall.b && v === wall.a) { edgeIdx = i; sameDir = false; break; }
+    }
+
+    const computeCornerInnerPt = (vertex, adjWall, awayFromVertexPt, wallInN, wallDir) => {
+        if (!adjWall || !awayFromVertexPt) return { x: vertex.x + wallInN.x * halfT, y: vertex.y + wallInN.y * halfT };
+        const lAdj = dist(vertex, awayFromVertexPt);
+        if (lAdj < 1) return { x: vertex.x + wallInN.x * halfT, y: vertex.y + wallInN.y * halfT };
+        const vAdj = { x: (awayFromVertexPt.x - vertex.x) / lAdj, y: (awayFromVertexPt.y - vertex.y) / lAdj };
+        // Pháp tuyến vào lòng phòng R cho cạnh kề: dựng trực giao bên đúng theo cross với cạnh wall
+        const perp1 = { x: -vAdj.y, y: vAdj.x };
+        // Lấy hướng nào hướng về phía cùng vòng trong của phòng dựa trên edge direction quanh R
+        const adjInN = areaSign * (
+            ((vertex.x === awayFromVertexPt.x && vertex.y === awayFromVertexPt.y) ? 0 : 1)
+        );
+        void adjInN;
+        // Dùng góc quét cạnh theo đúng thứ tự trên rIds để lấy inward normal 100% chính xác
+        return null;
+    };
+    void computeCornerInnerPt;
+
+    const edgeInNormal = (uPt, vPt) => {
+        const l = dist(uPt, vPt);
+        if (l < 1) return { x: -nx, y: -ny };
+        const dx = (vPt.x - uPt.x) / l, dy = (vPt.y - uPt.y) / l;
+        // Trên trục Y-down, khi shoelaceArea > 0 (CW), (-dy, +dx) luôn hướng vào trong phòng R
+        return { x: -areaSign * dy, y: areaSign * dx };
+    };
+
+    let pInnerA = { x: a.x - nx * halfT, y: a.y - ny * halfT };
+    let pInnerB = { x: b.x - nx * halfT, y: b.y - ny * halfT };
+
+    if (edgeIdx >= 0 && rIds.length >= 3) {
+        const rn = rIds.length;
+        const iU = edgeIdx;
+        const iV = (edgeIdx + 1) % rn;
+        const iPrev = (iU - 1 + rn) % rn;
+        const iNext = (iV + 1) % rn;
+
+        const ptU = nodeById.get(rIds[iU]);
+        const ptV = nodeById.get(rIds[iV]);
+        const ptPrev = nodeById.get(rIds[iPrev]);
+        const ptNext = nodeById.get(rIds[iNext]);
+
+        if (ptU && ptV && ptPrev && ptNext) {
+            const wMainInN = edgeInNormal(ptU, ptV);
+            const wMainDir = { x: (ptV.x - ptU.x) / dist(ptU, ptV), y: (ptV.y - ptU.y) / dist(ptU, ptV) };
+
+            const wPrev = findWallBetween(walls, rIds[iPrev], rIds[iU]);
+            const prevHalf = (wPrev?.thickness || 110) / 2;
+            const prevInN = edgeInNormal(ptPrev, ptU);
+            const prevDir = { x: (ptU.x - ptPrev.x) / Math.max(1, dist(ptPrev, ptU)), y: (ptU.y - ptPrev.y) / Math.max(1, dist(ptPrev, ptU)) };
+
+            const wNext = findWallBetween(walls, rIds[iV], rIds[iNext]);
+            const nextHalf = (wNext?.thickness || 110) / 2;
+            const nextInN = edgeInNormal(ptV, ptNext);
+            const nextDir = { x: (ptNext.x - ptV.x) / Math.max(1, dist(ptV, ptNext)), y: (ptNext.y - ptV.y) / Math.max(1, dist(ptV, ptNext)) };
+
+            const pU_in = intersectRay2D(
+                { x: ptU.x + wMainInN.x * halfT, y: ptU.y + wMainInN.y * halfT },
+                wMainDir,
+                { x: ptU.x + prevInN.x * prevHalf, y: ptU.y + prevInN.y * prevHalf },
+                prevDir
+            ) || { x: ptU.x + wMainInN.x * halfT, y: ptU.y + wMainInN.y * halfT };
+
+            const pV_in = intersectRay2D(
+                { x: ptV.x + wMainInN.x * halfT, y: ptV.y + wMainInN.y * halfT },
+                wMainDir,
+                { x: ptV.x + nextInN.x * nextHalf, y: ptV.y + nextInN.y * nextHalf },
+                nextDir
+            ) || { x: ptV.x + wMainInN.x * halfT, y: ptV.y + wMainInN.y * halfT };
+
+            // Đảm bảo trả đúng pInnerA ứng với wall.a và pInnerB ứng với wall.b
+            if (sameDir) {
+                pInnerA = pU_in;
+                pInnerB = pV_in;
+            } else {
+                pInnerA = pV_in;
+                pInnerB = pU_in;
+            }
+        }
+    }
+
+    const maxTrim = Math.max(halfT, 180) * 2.5;
+    const rawTrimA = (pInnerA.x - a.x) * ux + (pInnerA.y - a.y) * uy;
+    const rawTrimB = (pInnerB.x - b.x) * (-ux) + (pInnerB.y - b.y) * (-uy);
+    const trimA = Math.max(-maxTrim, Math.min(maxTrim, Math.round(rawTrimA * 10) / 10));
+    const trimB = Math.max(-maxTrim, Math.min(maxTrim, Math.round(rawTrimB * 10) / 10));
+    const innerLen = Math.max(10, Math.round((len - trimA - trimB) * 10) / 10);
+
+    return {
+        nx, ny, ux, uy, a, b, len,
+        innerLen, trimA, trimB, pInnerA, pInnerB,
+        hasRoom: true,
+    };
+}
+
+/**
+ * Chuỗi đoạn tường + cửa theo toạ độ LỌT LÒNG từ pInnerA -> pInnerB.
+ */
+export function wallInnerSegments(wall, span) {
+    const raw = wallSegments(wall, span.len);
+    if (!raw.length || (!span.trimA && !span.trimB)) return raw;
+    return raw.map((s, i) => {
+        const trimStart = i === 0 ? span.trimA : 0;
+        const trimEnd = i === raw.length - 1 ? span.trimB : 0;
+        const from = s.from - span.trimA + (i === 0 ? span.trimA : 0);
+        const to = s.to - span.trimA - (i === raw.length - 1 ? span.trimB : 0);
+        if (s.kind === 'seg') {
+            return {
+                ...s,
+                edgeTrim: i === 0 ? span.trimA : (i === raw.length - 1 ? span.trimB : 0),
+                from: Math.max(0, from),
+                to: Math.max(Math.max(0, from), to),
+                len: Math.max(0, s.len - trimStart - trimEnd),
+            };
+        }
+        return {
+            ...s,
+            from: s.from - span.trimA,
+            to: s.to - span.trimA,
+        };
+    });
+}
+
+/**
+ * Đa giác vát góc chuẩn (mitered) cho tường `wall`: giúp tất cả các tường nối góc
+ * khít nhau thành 1 khung liền mạch góc vuông/vát sắc nét (kiểu bản vẽ kiến trúc CAD chuyên nghiệp).
+ */
+export function wallMiterPolygon(plan, wall) {
+    const nodes = plan?.nodes || [];
+    const walls = plan?.walls || [];
+    const nodeById = new Map(nodes.map(n => [n.id, n]));
+    const a = nodeById.get(wall?.a);
+    const b = nodeById.get(wall?.b);
+    if (!a || !b) return [];
+    const len = dist(a, b);
+    if (len < 1) return [];
+    const ux = (b.x - a.x) / len, uy = (b.y - a.y) / len;
+    const h = (wall.thickness || 110) / 2;
+    const leftN = { x: -uy, y: ux };
+    const rightN = { x: uy, y: -ux };
+
+    const miterAtNode = (node, outDir, sideN) => {
+        const inc = [];
+        for (const ow of walls) {
+            if (ow.a !== node.id && ow.b !== node.id) continue;
+            const other = nodeById.get(ow.a === node.id ? ow.b : ow.a);
+            if (!other || dist(node, other) < 1) continue;
+            const ang = Math.atan2(other.y - node.y, other.x - node.x);
+            inc.push({ wall: ow, other, ang });
+        }
+        const fallbackPt = { x: node.x + sideN.x * h, y: node.y + sideN.y * h };
+        if (inc.length < 2) return fallbackPt;
+
+        inc.sort((p, q) => p.ang - q.ang);
+        const selfIdx = inc.findIndex(x => x.wall.id === wall.id);
+        if (selfIdx < 0) return fallbackPt;
+
+        // Cạnh kề theo chiều tăng/giảm góc quanh node (tuỳ phía leftN hay rightN)
+        const sideCross = outDir.x * sideN.y - outDir.y * sideN.x; // leftN = +1, rightN = -1
+        const step = sideCross > 0 ? 1 : -1;
+        const adj = inc[(selfIdx + step + inc.length) % inc.length];
+        if (!adj || adj.wall.id === wall.id) return fallbackPt;
+
+        const adjL = dist(node, adj.other);
+        const adjDir = { x: (adj.other.x - node.x) / adjL, y: (adj.other.y - node.y) / adjL };
+        // Pháp tuyến của cạnh kề hướng vào cùng góc quạt giữa `wall` và `adj`
+        const adjH = (adj.wall.thickness || 110) / 2;
+        const adjN1 = { x: -adjDir.y, y: adjDir.x };
+        const dotSameSector = adjN1.x * outDir.x + adjN1.y * outDir.y;
+        const adjN = dotSameSector >= 0 ? adjN1 : { x: -adjN1.x, y: -adjN1.y };
+
+        const hit = intersectRay2D(
+            { x: node.x + sideN.x * h, y: node.y + sideN.y * h },
+            outDir,
+            { x: node.x + adjN.x * adjH, y: node.y + adjN.y * adjH },
+            adjDir
+        );
+        if (!hit) return fallbackPt;
+        const ext = (hit.x - node.x) * (-outDir.x) + (hit.y - node.y) * (-outDir.y);
+        const maxExt = Math.max(h, adjH) * 2.2;
+        if (Math.abs(ext) > maxExt || dist(node, hit) > maxExt * 1.5) return fallbackPt;
+        return hit;
+    };
+
+    const aL = miterAtNode(a, { x: ux, y: uy }, leftN);
+    const aR = miterAtNode(a, { x: ux, y: uy }, rightN);
+    const bL = miterAtNode(b, { x: -ux, y: -uy }, leftN);
+    const bR = miterAtNode(b, { x: -ux, y: -uy }, rightN);
+
+    // Chèn chính tâm nút A & B tại ngã 3+ tường để kín 100% điểm giao chữ T
+    return [a, aL, bL, b, bR, aR];
 }
 
 /**
@@ -1574,13 +2098,14 @@ export function computePlanSummary(doc) {
     const labels = computeNodeLabels(plan);
 
     const wallItems = walls.filter(w => !w.column).map(w => {
-        const a = nodeById.get(w.a), b = nodeById.get(w.b);
-        const len = a && b ? Math.round(dist(a, b)) : 0;
+        const span = wallInnerSpan(plan, w);
+        const len = Math.round(span.innerLen);
         const name = `${labels.get(w.a) || '?'}–${labels.get(w.b) || '?'}`;
         return {
             id: w.id,
             name,
             len,
+            centerLen: Math.round(span.len),
             measured: !!w.edited,
             openingsCount: (w.openings || []).length,
         };

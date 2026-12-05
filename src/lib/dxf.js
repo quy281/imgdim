@@ -3,7 +3,7 @@
 // R12 has no Unicode: non-ASCII escaped as \U+XXXX (AutoCAD reads this).
 import {
     dist, bboxOfPlan, wallSegments, wallFrame, openingV, ceilingHeight,
-    roomFaces, projectItemOnWall, SLAB_DEFAULT,
+    roomFaces, projectItemOnWall, SLAB_DEFAULT, wallInnerSpan,
 } from './geometry';
 import { catalogItem, resolveZ } from './furnitureCatalog';
 import { projectItemDetailOnWall } from './projectionEngine';
@@ -280,13 +280,14 @@ export function generateDxf(doc) {
             const b = nodeById.get(w.b);
             if (!a || !b) continue;
             line('WALL', a, b);
-            const len = dist(a, b);
+            const span = wallInnerSpan(plan, w);
+            const len = span.len;
             if (len > 0) {
                 const nx = -(b.y - a.y) / len;
                 const ny = (b.x - a.x) / len;
                 const off = w.thickness / 2 + 180;
                 const mid = { x: (a.x + b.x) / 2 + nx * off, y: (a.y + b.y) / 2 + ny * off };
-                text('DIM', mid, 150, String(Math.round(len)));
+                text('DIM', mid, 150, String(Math.round(span.innerLen)));
 
                 const ux = (b.x - a.x) / len;
                 const uy = (b.y - a.y) / len;
