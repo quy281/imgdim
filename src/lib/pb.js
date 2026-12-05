@@ -2924,6 +2924,11 @@ export async function enqueueSketchUp(targetType, itemId, projectId = '', title 
     }, 1);
 }
 
+export async function fetchSketchupBridge() {
+    if (!isLoggedIn()) throw new PbError('Cần đăng nhập để xem Kho ván Cloud', 401);
+    return api('sketchup/bridge', { method: 'GET' }, 1);
+}
+
 export async function syncBoardQr(doc) {
     if (!isLoggedIn()) throw new PbError('Cần đăng nhập để tạo mã QR trên Cloud', 401);
     return api('board-qr/sync', {
@@ -2949,11 +2954,21 @@ export async function fetchPublicBoardQr(qrId) {
     return res.json();
 }
 
-export async function updateBoardQrStatus(qrId, { market_status, location } = {}) {
+export async function updateBoardQrStatus(qrId, { market_status, location, photo_data_url, description } = {}) {
     if (!isLoggedIn()) throw new PbError('Cần đăng nhập để cập nhật kho ván', 401);
+    const payload = { market_status, location };
+    if (photo_data_url !== undefined) payload.photo_data_url = photo_data_url;
+    if (description !== undefined) payload.description = description;
     return api(`board-qr/${encodeURIComponent(qrId)}/status`, {
         method: 'PATCH',
-        body: JSON.stringify({ market_status, location }),
+        body: JSON.stringify(payload),
+    }, 1);
+}
+
+export async function deleteBoardQr(idOrDocId) {
+    if (!isLoggedIn()) throw new PbError('Cần đăng nhập để xóa tấm ván khỏi Kho Cloud', 401);
+    return api(`board-qr/${encodeURIComponent(String(idOrDocId || '').trim())}`, {
+        method: 'DELETE',
     }, 1);
 }
 

@@ -3,6 +3,7 @@ import QRCore from 'qrcode/lib/core/qrcode.js';
 import {
     putMediaObject,
     getMediaObject,
+    deleteMediaObject,
     storeJsonWithOffload,
     loadJsonWithOffload,
 } from './storage.js';
@@ -46,6 +47,7 @@ const BRIDGE_DDL = [
         photo_data_url TEXT NOT NULL DEFAULT '',
         skp_r2_key TEXT NOT NULL DEFAULT '',
         skp_filename TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
         updated_ms INTEGER NOT NULL DEFAULT 0,
         updated_by TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
@@ -60,6 +62,12 @@ export async function ensureBridgeTables(db) {
     for (const sql of BRIDGE_DDL) {
         await db.prepare(sql).run();
     }
+    try {
+        const cols = (await db.prepare('PRAGMA table_info("board_qr")').all()).results || [];
+        if (!cols.some(c => c.name === 'description')) {
+            await db.prepare("ALTER TABLE board_qr ADD COLUMN description TEXT NOT NULL DEFAULT ''").run();
+        }
+    } catch { /* ignore */ }
     ensuredDbs.add(db);
 }
 
@@ -169,6 +177,7 @@ function buildPublicBoardQrPayload(row, origin, { includeSvg = true } = {}) {
         photo_data_url: row.photo_data_url || '',
         has_skp: !!row.skp_r2_key,
         skp_filename: row.skp_filename || `${asciiSlug(row.code || row.qr_id)}.skp`,
+        description: row.description || '',
         qr_url: qrUrl,
         qr_svg: includeSvg ? buildQrSvg(qrUrl) : '',
         updated_ms: Number(row.updated_ms || 0),
@@ -373,6 +382,9 @@ async function upsertBoardQrAndDoc(env, auth, raw, { origin, teamId, projectId, 
     const marketStatus = String(
         raw.market_status ?? raw.board?.market?.status ?? existingBoard.market?.status ?? existingQr?.market_status ?? 'available'
     ).trim() || 'available';
+    const description = String(
+        raw.description ?? raw.note ?? raw.board?.description ?? existingBoard.description ?? existingQr?.description ?? ''
+    ).trim().slice(0, 400);
 
     const photoRaw = raw.photo_data_url ?? raw.photoThumb ?? raw.board?.photoThumb ?? raw.board?.market?.photoThumb ?? existingBoard.photoThumb ?? existingQr?.photo_data_url ?? '';
     const photoDataUrl = typeof photoRaw === 'string' && photoRaw.length <= 160_000 ? photoRaw : (existingQr?.photo_data_url || '');
@@ -416,6 +428,7 @@ async function upsertBoardQrAndDoc(env, auth, raw, { origin, teamId, projectId, 
             qrId,
             skpR2Key,
             skpFilename,
+            ...(description ? { description } : {}),
             ...(photoDataUrl ? { photoThumb: photoDataUrl } : {}),
             ...(mergedMarket ? { market: mergedMarket } : {}),
             notes: Array.isArray(raw.notes ?? raw.board?.notes ?? existingBoard.notes)
@@ -451,8 +464,8 @@ async function upsertBoardQrAndDoc(env, auth, raw, { origin, teamId, projectId, 
         `INSERT INTO board_qr (
             qr_id, doc_id, project_id, team, owner, code, title, material, thickness, color,
             location, grain, width_mm, height_mm, area_m2, outline_json, market_status,
-            photo_data_url, skp_r2_key, skp_filename, updated_ms, updated_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            photo_data_url, skp_r2_key, skp_filename, description, updated_ms, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(doc_id) DO UPDATE SET
             project_id=excluded.project_id,
             team=excluded.team,
@@ -471,6 +484,7 @@ async function upsertBoardQrAndDoc(env, auth, raw, { origin, teamId, projectId, 
             photo_data_url=CASE WHEN excluded.photo_data_url != '' THEN excluded.photo_data_url ELSE board_qr.photo_data_url END,
             skp_r2_key=CASE WHEN excluded.skp_r2_key != '' THEN excluded.skp_r2_key ELSE board_qr.skp_r2_key END,
             skp_filename=CASE WHEN excluded.skp_filename != '' THEN excluded.skp_filename ELSE board_qr.skp_filename END,
+            description=CASE WHEN excluded.description != '' THEN excluded.description ELSE board_qr.description END,
             updated_ms=excluded.updated_ms,
             updated_by=excluded.updated_by,
             updated_at=excluded.updated_at`
@@ -478,7 +492,7 @@ async function upsertBoardQrAndDoc(env, auth, raw, { origin, teamId, projectId, 
         qrId, docId, effProjectId || '', effTeam || '', existingSurvey?.owner || auth.id,
         code, title, material, thickness, color, location, grain,
         widthMm, heightMm, areaM2, JSON.stringify(outline), marketStatus,
-        photoDataUrl, skpR2Key, skpFilename, nowMs, updatedBy, ts, ts,
+        photoDataUrl, skpR2Key, skpFilename, description, nowMs, updatedBy, ts, ts,
     ).run();
 
     const savedRow = await env.DB.prepare('SELECT * FROM board_qr WHERE doc_id = ?').bind(docId).first();
@@ -487,6 +501,78 @@ async function upsertBoardQrAndDoc(env, auth, raw, { origin, teamId, projectId, 
         item_id: docId,
         project_id: effProjectId || '',
     };
+}
+
+export async function cleanupBoardAssetsForDoc(env, docId, qrId = '') {
+    const dId = String(docId || '').trim();
+    const qId = String(qrId || '').trim();
+    if (!dId && !qId) return;
+    await ensureBridgeTables(env.DB);
+    const clauses = [];
+    const params = [];
+    if (dId) { clauses.push('doc_id = ?'); params.push(dId); }
+    if (qId) { clauses.push('qr_id = ?'); params.push(qId); }
+    const matching = (await env.DB.prepare(`SELECT qr_id, doc_id, skp_r2_key FROM board_qr WHERE ${clauses.join(' OR ')}`).bind(...params).all()).results || [];
+    for (const r of matching) {
+        if (r?.skp_r2_key) await deleteMediaObject(env, r.skp_r2_key);
+    }
+    await env.DB.prepare(`DELETE FROM board_qr WHERE ${clauses.join(' OR ')}`).bind(...params).run();
+    if (dId) {
+        await env.DB.prepare("DELETE FROM sketchup_queue WHERE target_type = 'board' AND item_id = ?").bind(dId).run();
+    }
+}
+
+export async function deleteBoardRecordAndAssets(env, auth, idOrQrId, helpers) {
+    await ensureBridgeTables(env.DB);
+    const key = String(idOrQrId || '').trim();
+    if (!key) return { ok: false, status: 400, error: 'Thiếu mã tấm ván cần xóa' };
+
+    const qrRow = await env.DB.prepare('SELECT * FROM board_qr WHERE qr_id = ? OR doc_id = ? LIMIT 1')
+        .bind(key, key).first();
+
+    let si = null;
+    const candidateDocId = qrRow?.doc_id || key;
+    const siRows = (await env.DB.prepare(
+        'SELECT * FROM survey_items WHERE (item_id = ? OR id = ?) AND deleted = 0 ORDER BY updated_ms DESC'
+    ).bind(candidateDocId, key).all()).results || [];
+    for (const r of siRows) {
+        if (await helpers.canAccessSurveyRow(env.DB, auth, r)) {
+            si = r;
+            break;
+        }
+    }
+    if (!si && siRows.length > 0 && !qrRow) {
+        return { ok: false, status: 403, error: 'Không có quyền xóa tấm ván này' };
+    }
+    if (!qrRow && !si) {
+        return { ok: false, status: 404, error: 'Không tìm thấy tấm ván trong Kho' };
+    }
+
+    const tmIds = auth.su ? null : await getTeamIdsCached(env.DB, auth.id);
+    if (qrRow && !auth.su && qrRow.owner !== auth.id && !(qrRow.team && tmIds?.has(qrRow.team))) {
+        return { ok: false, status: 403, error: 'Forbidden' };
+    }
+    if (si && !auth.su && si.owner !== auth.id && !(si.team && tmIds?.has(si.team))) {
+        return { ok: false, status: 403, error: 'Forbidden' };
+    }
+
+    const targetDocId = si?.item_id || qrRow?.doc_id || candidateDocId;
+    const targetQrId = qrRow?.qr_id || '';
+
+    await cleanupBoardAssetsForDoc(env, targetDocId, targetQrId);
+    if (si) {
+        if (si.photo_r2_key) await deleteMediaObject(env, si.photo_r2_key);
+        if (si.data_r2_key) await deleteMediaObject(env, si.data_r2_key);
+        await env.DB.prepare('DELETE FROM survey_items WHERE id = ?').bind(si.id).run();
+    }
+    if (targetDocId) {
+        const actor = String(auth.user?.name || auth.user?.username || auth.user?.email || 'MKG');
+        await env.DB.prepare(
+            'INSERT INTO deletions (id, item_id, kind, at, by, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+        ).bind(helpers.genId15(), String(targetDocId), 'doc', Date.now(), actor, helpers.nowIso()).run().catch(() => {});
+    }
+
+    return { ok: true, status: 200, deleted_doc_id: targetDocId, deleted_qr_id: targetQrId };
 }
 
 export async function handleBoardQrEndpoints(req, env, auth, subPath, url, helpers) {
@@ -547,7 +633,7 @@ export async function handleBoardQrEndpoints(req, env, auth, subPath, url, helpe
         return helpers.jsonRes({ ok: true, ...res });
     }
 
-    // 3. Cap nhat trang thai / vi tri kho nhanh tu man hinh QR
+    // 3. Cap nhat trang thai / vi tri kho / anh thuc te nhanh tu man hinh QR
     const stMatch = subPath.match(/^\/board-qr\/([^/]+)\/status$/);
     if (stMatch && req.method === 'PATCH') {
         const qrId = decodeURIComponent(stMatch[1]);
@@ -562,29 +648,46 @@ export async function handleBoardQrEndpoints(req, env, auth, subPath, url, helpe
             ? body.market_status : row.market_status;
         const nextLoc = typeof body?.location === 'string' && body.location.trim()
             ? body.location.trim() : row.location;
+        const hasPhotoField = Object.prototype.hasOwnProperty.call(body || {}, 'photo_data_url')
+            || Object.prototype.hasOwnProperty.call(body || {}, 'photoThumb');
+        const rawPhoto = body?.photo_data_url ?? body?.photoThumb;
+        let nextPhoto = row.photo_data_url || '';
+        if (hasPhotoField && typeof rawPhoto === 'string') {
+            if (rawPhoto === '') {
+                nextPhoto = '';
+            } else if (rawPhoto.length <= 160_000 && rawPhoto.startsWith('data:image/')) {
+                nextPhoto = rawPhoto;
+            }
+        }
+        const nextDesc = typeof body?.description === 'string'
+            ? body.description.trim().slice(0, 400) : (row.description || '');
         const nowMs = Date.now();
         const ts = helpers.nowIso();
         const updatedBy = auth.user?.name || auth.user?.username || auth.user?.email || 'MKG';
 
         await env.DB.prepare(
-            `UPDATE board_qr SET market_status=?, location=?, updated_ms=?, updated_by=?, updated_at=? WHERE qr_id=?`
-        ).bind(nextStatus, nextLoc, nowMs, updatedBy, ts, qrId).run();
+            `UPDATE board_qr SET market_status=?, location=?, photo_data_url=?, description=?, updated_ms=?, updated_by=?, updated_at=? WHERE qr_id=?`
+        ).bind(nextStatus, nextLoc, nextPhoto, nextDesc, nowMs, updatedBy, ts, qrId).run();
 
         const si = await findAccessibleItem(env, auth, row.doc_id, helpers);
         if (si) {
             const data = (await loadJsonWithOffload(env, si.data_json, si.data_r2_key)) || {};
             const board = data.board || {};
+            const nextMarket = board.market
+                ? { ...board.market, status: nextStatus, ...(nextPhoto ? { photoThumb: nextPhoto } : {}) }
+                : { status: nextStatus, listed: false, code: row.code };
+            const nextBoard = {
+                ...board,
+                qrId,
+                location: nextLoc,
+                description: nextDesc,
+                photoThumb: nextPhoto,
+                market: nextMarket,
+            };
             const nextData = {
                 ...data,
                 updatedAt: nowMs,
-                board: {
-                    ...board,
-                    qrId,
-                    location: nextLoc,
-                    market: board.market
-                        ? { ...board.market, status: nextStatus }
-                        : { status: nextStatus, listed: false, code: row.code },
-                },
+                board: nextBoard,
             };
             const { jsonText, r2Key } = await storeJsonWithOffload(env, 'survey_items', si.id, nextData, si.data_r2_key);
             await env.DB.prepare(
@@ -593,6 +696,14 @@ export async function handleBoardQrEndpoints(req, env, auth, subPath, url, helpe
         }
         const fresh = await env.DB.prepare('SELECT * FROM board_qr WHERE qr_id = ?').bind(qrId).first();
         return helpers.jsonRes({ ok: true, ...buildPublicBoardQrPayload(fresh, origin) });
+    }
+
+    // 4. Xoa tam van kho + QR + R2 .skp
+    const delMatch = subPath.match(/^\/board-qr\/([^/]+)$/);
+    if (delMatch && req.method === 'DELETE') {
+        const res = await deleteBoardRecordAndAssets(env, auth, decodeURIComponent(delMatch[1]), helpers);
+        if (!res.ok) return helpers.errRes(res.error || 'Failed', res.status || 400);
+        return helpers.jsonRes(res);
     }
 
     return helpers.errRes('Not found', 404);
@@ -695,6 +806,8 @@ export async function handleSketchUpBridge(req, env, auth, subPath, url, helpers
                 area_m2: areaM2,
                 outline,
                 market_status: b.market?.status || 'available',
+                photo_data_url: b.photoThumb || b.market?.photoThumb || '',
+                description: b.description || '',
                 has_skp: !!b.skpR2Key,
                 qr_url: b.qrId ? `${origin}/?qr=${encodeURIComponent(b.qrId)}` : '',
                 updated_ms: Number(row.updated_ms || 0),
@@ -713,9 +826,15 @@ export async function handleSketchUpBridge(req, env, auth, subPath, url, helpers
         if (!targetType || !itemId) return helpers.errRes('Thiếu target_type hoặc item_id', 400);
 
         const rec = await findAccessibleItem(env, auth, itemId, helpers);
-        const qrRec = targetType === 'board' && !rec
-            ? await env.DB.prepare('SELECT * FROM board_qr WHERE doc_id = ? OR qr_id = ?').bind(itemId, itemId).first()
+        let qrRec = targetType === 'board'
+            ? await env.DB.prepare('SELECT * FROM board_qr WHERE doc_id = ? OR qr_id = ?').bind(rec?.item_id || itemId, itemId).first()
             : null;
+        if (!rec && qrRec) {
+            const tmIds = auth.su ? null : await getTeamIdsCached(env.DB, auth.id);
+            if (!auth.su && qrRec.owner !== auth.id && !(qrRec.team && tmIds?.has(qrRec.team))) {
+                qrRec = null;
+            }
+        }
         if (!rec && !qrRec) return helpers.errRes('Không tìm thấy tài liệu hoặc không có quyền truy cập', 404);
 
         const actualItemId = rec?.item_id || qrRec?.doc_id || itemId;
@@ -723,6 +842,7 @@ export async function handleSketchUpBridge(req, env, auth, subPath, url, helpers
         const title = String(body?.title || rec?.name || qrRec?.title || qrRec?.code || actualItemId).trim();
         const nowMs = Date.now();
         const ownerName = auth.user?.name || auth.user?.username || auth.user?.email || 'MKG';
+        const boardPayload = qrRec ? buildPublicBoardQrPayload(qrRec, url.origin, { includeSvg: false }) : null;
 
         const existing = await env.DB.prepare(
             "SELECT id FROM sketchup_queue WHERE target_type = ? AND item_id = ? AND status = 'pending' LIMIT 1"
@@ -730,7 +850,7 @@ export async function handleSketchUpBridge(req, env, auth, subPath, url, helpers
         if (existing?.id) {
             await env.DB.prepare('UPDATE sketchup_queue SET created_ms = ?, title = ?, owner_name = ? WHERE id = ?')
                 .bind(nowMs, title, ownerName, existing.id).run();
-            return helpers.jsonRes({ ok: true, id: existing.id, deduped: true });
+            return helpers.jsonRes({ ok: true, id: existing.id, deduped: true, item_id: actualItemId, board: boardPayload });
         }
 
         const qId = helpers.genId15();
@@ -742,7 +862,7 @@ export async function handleSketchUpBridge(req, env, auth, subPath, url, helpers
             String(body?.project_id || rec?.project_id || qrRec?.project_id || ''),
             title, nowMs,
         ).run();
-        return helpers.jsonRes({ ok: true, id: qId });
+        return helpers.jsonRes({ ok: true, id: qId, item_id: actualItemId, board: boardPayload });
     }
 
     // 3. Xac nhan SketchUp da keo xong Queue item
@@ -928,10 +1048,20 @@ export async function handleSketchUpBridge(req, env, auth, subPath, url, helpers
             height_mm: heightMm,
             area_m2: areaM2,
             outline,
+            photo_data_url: b.photoThumb || b.market?.photoThumb || '',
+            description: b.description || '',
             has_skp: false,
             skp_download_path: '',
             doc,
         });
+    }
+
+    // 6b. Xoa 1 tam van kho (Web / SketchUp) + xoa board_qr + R2 .skp
+    const boardDelMatch = subPath.match(/^\/sketchup\/boards\/([^/]+)$/);
+    if (boardDelMatch && req.method === 'DELETE') {
+        const res = await deleteBoardRecordAndAssets(env, auth, decodeURIComponent(boardDelMatch[1]), helpers);
+        if (!res.ok) return helpers.errRes(res.error || 'Failed', res.status || 400);
+        return helpers.jsonRes(res);
     }
 
     // 7. SketchUp -> Kho van: Push 1 hoac nhieu tam van (giu nguyen QR cu neu cat lai tu van da co QR)

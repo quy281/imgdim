@@ -274,6 +274,9 @@ function populateRoomScene(scene, doc, activeRoom = null, { onModelLoaded } = {}
 
         wallRoot.add(fullGrp);
         wallRoot.add(cutGrp);
+        wallRoot.traverse(ch => {
+            if (ch.isMesh) ch.userData = { wallId: w.id, wallLen: Math.round(len) };
+        });
         scene.add(wallRoot);
 
         const ux = (b.x - a.x) / len, uz = (b.y - a.y) / len;
@@ -422,7 +425,7 @@ export async function captureRoom3DDataURL(doc, { width = 920, height = 620, cut
 /**
  * Góc 3D sơ bộ của Phòng / Toàn mặt bằng (SketchUp-style Interactive 3D Room View).
  */
-export default function Room3DView({ doc, initialRoomId = 'all', onClose }) {
+export default function Room3DView({ doc, initialRoomId = 'all', onEditWall, onQuickAddItem, onClose }) {
     const mountRef = useRef(null);
     const threeRef = useRef(null);
     const rooms = doc?.plan?.rooms || [];
@@ -436,6 +439,7 @@ export default function Room3DView({ doc, initialRoomId = 'all', onClose }) {
     // 'auto' = Tự hạ tường chắn mắt | 'full' = Tường cao đủ | 'low' = Hạ thấp mọi tường
     const [wallMode, setWallMode] = useState('auto');
     const [busy, setBusy] = useState(false);
+    const [selWall3D, setSelWall3D] = useState(null); // { wallId, wallLen }
 
     const activeRoom = useMemo(
         () => (roomFilter === 'all' ? null : rooms.find(r => r.id === roomFilter) || null),
@@ -513,7 +517,38 @@ export default function Room3DView({ doc, initialRoomId = 'all', onClose }) {
         });
         ro.observe(container);
 
+        // Bấm nhanh vào tường trong 3D để hiện kích thước & cho phép sửa KT trực tiếp
+        const raycaster = new THREE.Raycaster();
+        let downPt = null;
+        const onPointerDown = (ev) => { downPt = { x: ev.clientX, y: ev.clientY }; };
+        const onPointerUp = (ev) => {
+            if (!downPt) return;
+            const moved = Math.hypot(ev.clientX - downPt.x, ev.clientY - downPt.y);
+            downPt = null;
+            if (moved > 6) return;
+            const rect = renderer.domElement.getBoundingClientRect();
+            const ndc = new THREE.Vector2(
+                ((ev.clientX - rect.left) / rect.width) * 2 - 1,
+                -((ev.clientY - rect.top) / rect.height) * 2 + 1
+            );
+            raycaster.setFromCamera(ndc, camera);
+            const hits = raycaster.intersectObjects(scene.children, true);
+            const wallHit = hits.find(h => h.object?.visible && h.object?.userData?.wallId);
+            if (wallHit) {
+                setSelWall3D({
+                    wallId: wallHit.object.userData.wallId,
+                    wallLen: wallHit.object.userData.wallLen,
+                });
+            } else {
+                setSelWall3D(null);
+            }
+        };
+        renderer.domElement.addEventListener('pointerdown', onPointerDown);
+        renderer.domElement.addEventListener('pointerup', onPointerUp);
+
         return () => {
+            renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+            renderer.domElement.removeEventListener('pointerup', onPointerUp);
             cancelAnimationFrame(animId);
             ro.disconnect();
             controls.removeEventListener('change', onControlsChange);
@@ -614,8 +649,57 @@ export default function Room3DView({ doc, initialRoomId = 'all', onClose }) {
                 </div>
 
                 <div className="room3d-hint">
-                    1 ngón xoay 360° · 2 ngón véo zoom & trượt góc nhìn
+                    1 ngón xoay 360° · 2 ngón zoom · Chạm tường để sửa KT
                 </div>
+
+                {selWall3D && (
+                    <div style={{
+                        position: 'absolute', left: 14, top: 14, zIndex: 10,
+                        background: 'rgba(15,23,42,0.9)', color: '#fff', borderRadius: 10,
+                        padding: '7px 11px', display: 'flex', alignItems: 'center', gap: 10, fontSize: 12.5,
+                    }}>
+                        <span>Tường đang chọn: <strong>{selWall3D.wallLen} mm</strong></span>
+                        {onEditWall && (
+                            <button
+                                type="button"
+                                className="banner-btn solid"
+                                onClick={() => onEditWall(selWall3D.wallId)}
+                            >
+                                ✏️ Sửa KT
+                            </button>
+                        )}
+                        <button type="button" onClick={() => setSelWall3D(null)} style={{ background: 'none', border: 'none', color: '#cbd5e1', cursor: 'pointer' }}>✕</button>
+                    </div>
+                )}
+
+                {onQuickAddItem && (
+                    <div style={{
+                        position: 'absolute', bottom: 44, left: '50%', transform: 'translateX(-50%)',
+                        zIndex: 10, display: 'flex', gap: 5, flexWrap: 'wrap', justifyContent: 'center',
+                        background: 'rgba(255,255,255,0.92)', backdropFilter: 'blur(6px)',
+                        padding: '5px 8px', borderRadius: 999, border: '1px solid #cbd5e1',
+                        boxShadow: '0 4px 14px rgba(15,23,42,0.12)', maxWidth: '94vw',
+                    }}>
+                        {[
+                            ['bed16', '+ Giường'],
+                            ['wardrobe', '+ Tủ áo'],
+                            ['sofa3', '+ Sofa'],
+                            ['table4', '+ Bàn ăn'],
+                            ['socket', '+ Ổ điện'],
+                            ['spotlight', '+ Đèn trần'],
+                        ].map(([k, lbl]) => (
+                            <button
+                                key={k}
+                                type="button"
+                                className="chip"
+                                style={{ margin: 0, fontSize: 11.5, padding: '3px 9px' }}
+                                onClick={() => onQuickAddItem(k)}
+                            >
+                                {lbl}
+                            </button>
+                        ))}
+                    </div>
+                )}
             </div>
 
             <div className="elev-faces">

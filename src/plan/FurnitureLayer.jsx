@@ -655,6 +655,95 @@ export function Symbol2D({ sym, w, d, sw, color, subColor, item, cat }) {
             return <Circle x={0} y={0} radius={Math.max(22, Math.min(hw, hd) * 0.55)} fill={sym === 'switch' ? color : '#ffffff'} {...st} />;
         }
 
+        case 'elec_panel': {
+            return (
+                <>
+                    <Rect x={-hw + 20} y={-hd + 12} width={w - 40} height={d - 24} fill="#fef08a" stroke="#ca8a04" strokeWidth={sw} listening={false} />
+                    <Line points={[-w * 0.14, -hd + 16, w * 0.08, 0, -w * 0.05, 0, w * 0.14, hd - 16]} stroke="#ca8a04" strokeWidth={sw * 1.4} listening={false} />
+                </>
+            );
+        }
+
+        case 'spotlight': {
+            const r = Math.max(30, Math.min(hw, hd) * 0.72);
+            return (
+                <>
+                    <Circle x={0} y={0} radius={r} fill="#fef9c3" stroke="#ca8a04" strokeWidth={sw} listening={false} />
+                    <Line points={[-r * 0.7, -r * 0.7, r * 0.7, r * 0.7]} stroke="#ca8a04" strokeWidth={sw * 0.9} listening={false} />
+                    <Line points={[r * 0.7, -r * 0.7, -r * 0.7, r * 0.7]} stroke="#ca8a04" strokeWidth={sw * 0.9} listening={false} />
+                </>
+            );
+        }
+
+        case 'chandelier':
+        case 'ceiling_fan': {
+            const r = Math.min(hw, hd) * 0.9;
+            return (
+                <>
+                    <Circle x={0} y={0} radius={r * 0.28} fill="#ffffff" {...st} />
+                    <Line points={[-r, 0, r, 0]} {...st} />
+                    <Line points={[0, -r, 0, r]} {...st} />
+                    {sym === 'chandelier' && <Circle x={0} y={0} radius={r} dash={[45, 35]} {...stThin} />}
+                </>
+            );
+        }
+
+        case 'wifi_ap':
+        case 'cam_sec': {
+            const r = Math.max(32, Math.min(hw, hd) * 0.65);
+            return (
+                <>
+                    <Circle x={0} y={0} radius={r * 0.55} fill="#dbeafe" stroke="#2563eb" strokeWidth={sw} listening={false} />
+                    <Arc x={0} y={0} innerRadius={r * 0.85} outerRadius={r * 0.85} angle={120} rotation={-150} stroke="#2563eb" strokeWidth={sw} listening={false} />
+                </>
+            );
+        }
+
+        case 'water_heater': {
+            return (
+                <>
+                    <Circle x={0} y={0} radius={Math.min(hw, hd) * 0.42} fill="#e0f2fe" stroke="#0284c7" strokeWidth={sw} listening={false} />
+                    <Line points={[-hw * 0.55, 0, hw * 0.55, 0]} stroke="#0284c7" strokeWidth={sw * 0.85} listening={false} />
+                </>
+            );
+        }
+
+        case 'water_pipe':
+        case 'floor_drain': {
+            const r = Math.max(24, Math.min(hw, hd) * 0.75);
+            return (
+                <>
+                    <Circle x={0} y={0} radius={r} fill="#e0f2fe" stroke="#0284c7" strokeWidth={sw} listening={false} />
+                    <Line points={[-r * 0.7, -r * 0.7, r * 0.7, r * 0.7]} stroke="#0284c7" strokeWidth={sw} listening={false} />
+                    <Line points={[r * 0.7, -r * 0.7, -r * 0.7, r * 0.7]} stroke="#0284c7" strokeWidth={sw} listening={false} />
+                </>
+            );
+        }
+
+        case 'beam_struct': {
+            return (
+                <>
+                    <Line points={[-hw, -hd, hw, hd]} dash={[60, 40]} {...stThin} />
+                    <Line points={[hw, -hd, -hw, hd]} dash={[60, 40]} {...stThin} />
+                </>
+            );
+        }
+
+        case 'cam_point': {
+            const r = Math.max(55, Math.min(hw, hd) * 0.65);
+            return (
+                <>
+                    <Circle x={0} y={0} radius={r} fill="#fef3c7" stroke="#d97706" strokeWidth={sw} listening={false} />
+                    <Line points={[-r * 0.5, r * 0.35, 0, -r * 0.8, r * 0.5, r * 0.35]} closed fill="#d97706" listening={false} />
+                </>
+            );
+        }
+
+        case 'pin_note': {
+            const r = Math.max(45, Math.min(hw, hd) * 0.6);
+            return <Circle x={0} y={0} radius={r} fill="#fee2e2" stroke="#dc2626" strokeWidth={sw * 1.4} listening={false} />;
+        }
+
         case 'altar': {
             const p = Math.min(w, d) * 0.11;
             const scrollW = Math.min(80, w * 0.07);
@@ -671,12 +760,17 @@ export function Symbol2D({ sym, w, d, sw, color, subColor, item, cat }) {
             );
         }
 
-        case 'stairs': {
+        case 'stairs':
+        case 'stairs_l':
+        case 'stairs_u': {
             const steps = Math.max(3, Math.round(d / 270));
             const lines = [];
             for (let i = 1; i < steps; i++) {
                 const y = -hd + (d / steps) * i;
                 lines.push(<Line key={i} points={[-hw, y, hw, y]} {...st} />);
+            }
+            if (sym === 'stairs_u') {
+                lines.push(<Line key="mid" points={[0, -hd + d * 0.35, 0, hd]} stroke={color} strokeWidth={sw * 1.5} listening={false} />);
             }
             lines.push(<Line key="ar" points={[0, hd - d * 0.08, 0, -hd + d * 0.08]} {...st} />);
             lines.push(<Line key="ah" points={[-w * 0.14, -hd + d * 0.2, 0, -hd + d * 0.08, w * 0.14, -hd + d * 0.2]} {...st} />);

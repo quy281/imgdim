@@ -429,6 +429,83 @@ export default function Symbol2DSvg({ cat, size = 68 }) {
                     <circle cx="0" cy="0" r="10" fill={sym === 'switch' ? stroke : '#ffffff'} stroke={stroke} strokeWidth={sw} />
                 );
             }
+            case 'elec_panel': {
+                return (
+                    <>
+                        <rect x={-hw} y={-hd} width={w} height={d} fill="#fef9c3" stroke={stroke} strokeWidth={sw} />
+                        <polyline points={`${-3},${-hd + 4} ${3},0 ${-2},0 ${3},${hd - 4}`} fill="none" stroke="#d97706" strokeWidth={sw} />
+                    </>
+                );
+            }
+            case 'spotlight': {
+                return (
+                    <>
+                        <circle cx="0" cy="0" r="10" fill="#fef9c3" stroke={stroke} strokeWidth={sw} />
+                        <line x1="-6" y1="-6" x2="6" y2="6" stroke={stroke} strokeWidth={swThin} />
+                        <line x1="6" y1="-6" x2="-6" y2="6" stroke={stroke} strokeWidth={swThin} />
+                    </>
+                );
+            }
+            case 'chandelier':
+            case 'ceiling_fan': {
+                const r = Math.min(hw, hd) - 2;
+                return (
+                    <>
+                        <circle cx="0" cy="0" r={r * 0.4} fill="#ffffff" stroke={stroke} strokeWidth={sw} />
+                        <line x1={-r} y1="0" x2={r} y2="0" stroke={stroke} strokeWidth={sw} />
+                        <line x1="0" y1={-r} x2="0" y2={r} stroke={stroke} strokeWidth={sw} />
+                        {sym === 'chandelier' && <circle cx="0" cy="0" r={r} fill="none" stroke={sub} strokeWidth={swThin} strokeDasharray="3,2" />}
+                    </>
+                );
+            }
+            case 'wifi_ap':
+            case 'cam_sec': {
+                return (
+                    <>
+                        <circle cx="0" cy="0" r="8" fill="#dbeafe" stroke="#2563eb" strokeWidth={sw} />
+                        <path d="M -11 -6 A 14 14 0 0 1 11 -6" fill="none" stroke="#2563eb" strokeWidth={swThin} />
+                    </>
+                );
+            }
+            case 'water_heater': {
+                return (
+                    <>
+                        <rect x={-hw} y={-hd} width={w} height={d} rx="4" fill="#e0f2fe" stroke="#0284c7" strokeWidth={sw} />
+                        <circle cx="0" cy="0" r="5" fill="#ffffff" stroke="#0284c7" strokeWidth={swThin} />
+                    </>
+                );
+            }
+            case 'water_pipe':
+            case 'floor_drain': {
+                return (
+                    <>
+                        <circle cx="0" cy="0" r={Math.min(hw, hd) - 2} fill="#e0f2fe" stroke="#0284c7" strokeWidth={sw} />
+                        <line x1="-7" y1="-7" x2="7" y2="7" stroke="#0284c7" strokeWidth={swThin} />
+                        <line x1="7" y1="-7" x2="-7" y2="7" stroke="#0284c7" strokeWidth={swThin} />
+                    </>
+                );
+            }
+            case 'beam_struct': {
+                return (
+                    <>
+                        <rect x={-hw} y={-hd} width={w} height={d} fill="none" stroke={stroke} strokeWidth={sw} strokeDasharray="5,3" />
+                        <line x1={-hw} y1={-hd} x2={hw} y2={hd} stroke={sub} strokeWidth={swThin} strokeDasharray="4,3" />
+                    </>
+                );
+            }
+            case 'cam_point': {
+                return (
+                    <>
+                        <circle cx="0" cy="0" r="9" fill="#fef3c7" stroke="#d97706" strokeWidth={sw} />
+                        <polygon points="-4,4 0,-9 4,4" fill="#d97706" />
+                    </>
+                );
+            }
+            case 'pin_note': {
+                return (
+                    <circle cx="0" cy="0" r="8" fill="#fee2e2" stroke="#dc2626" strokeWidth={sw} />
+                );
+            }
             case 'altar': {
                 return (
                     <>
@@ -438,7 +515,9 @@ export default function Symbol2DSvg({ cat, size = 68 }) {
                     </>
                 );
             }
-            case 'stairs': {
+            case 'stairs':
+            case 'stairs_l':
+            case 'stairs_u': {
                 const n = 7;
                 return (
                     <>

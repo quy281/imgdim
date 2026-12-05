@@ -17,6 +17,7 @@ import TeamAdminSheet from './ui/TeamAdminSheet';
 import CustomerInboxSheet from './ui/CustomerInboxSheet';
 import ShareViewer from './screens/ShareViewer';
 import BoardQrViewer from './screens/BoardQrViewer';
+import QrScannerModal from './ui/QrScannerModal';
 import { ToastHost, toast } from './ui/Toast';
 import * as db from './lib/db';
 import * as pb from './lib/pb';
@@ -110,6 +111,7 @@ export default function App() {
     const [account, setAccount] = useState(() => pb.me());
     const share = useRef(readShareParam()).current;
     const [qrViewId, setQrViewId] = useState(() => readQrParam());
+    const [qrScanOpen, setQrScanOpen] = useState(false);
     const customerPortal = useRef(customerPortalRequested()).current;
 
     const projectsRef = useRef([]);
@@ -422,8 +424,7 @@ export default function App() {
         navigate({ screen: 'board', projectId: doc.projectId, docId: doc.id });
     };
 
-    const createInventoryBoardDoc = async () => {
-        const at = pb.now();
+    const ensureInventoryProject = async (at = pb.now()) => {
         let project = projectsRef.current.find(isInventoryProject);
         if (!project) {
             project = {
@@ -439,6 +440,12 @@ export default function App() {
             await persistProjects(list => [project, ...list]);
             markDirty('project', project);
         }
+        return project;
+    };
+
+    const createInventoryBoardDoc = async () => {
+        const at = pb.now();
+        const project = await ensureInventoryProject(at);
         const all = await db.listAllDocs();
         const count = all.filter(d => d.type === 'board').length + 1;
         const doc = { ...newBoardDoc(project.id, `Ván tồn ${count}`), createdAt: at, updatedAt: at };
@@ -450,9 +457,60 @@ export default function App() {
         navigate({ screen: 'board', projectId: project.id, docId: doc.id });
     };
 
+    const quickCreateBoardDoc = async (payload = {}, { openEditor = false } = {}) => {
+        const at = pb.now();
+        const project = await ensureInventoryProject(at);
+        const all = await db.listAllDocs();
+        const count = all.filter(d => d.type === 'board').length + 1;
+        const base = newBoardDoc(project.id, payload.code || `Ván tồn ${count}`);
+        let doc = {
+            ...base,
+            name: payload.code || base.name,
+            board: {
+                ...base.board,
+                ...(payload.code ? { code: payload.code } : null),
+                ...(payload.material ? { material: payload.material } : null),
+                ...(payload.thickness ? { thickness: Number(payload.thickness) } : null),
+                ...(payload.color !== undefined ? { color: payload.color } : null),
+                ...(payload.location ? { location: payload.location } : null),
+                ...(Array.isArray(payload.outline) ? { outline: payload.outline } : null),
+                ...(payload.description ? { description: payload.description } : null),
+                ...(payload.photoThumb ? { photoThumb: payload.photoThumb } : null),
+            },
+            createdAt: at,
+            updatedAt: at,
+        };
+        await db.putDoc(doc);
+        refreshBoardMarketCount();
+        setDocs(await db.listDocs(project.id));
+        setBoardMarketDocs([doc, ...all.filter(d => d.type === 'board' && d.id !== doc.id)]);
+        markDirty('doc', doc);
+        if (pb.isLoggedIn() && !pb.isCustomer()) {
+            pb.syncBoardQr(doc).then(async (res) => {
+                if (res?.qr_id && doc.board?.qrId !== res.qr_id) {
+                    const withQr = { ...doc, board: { ...doc.board, qrId: res.qr_id } };
+                    await db.putDoc(withQr);
+                    setBoardMarketDocs(prev => prev.map(x => x.id === withQr.id ? withQr : x));
+                }
+            }).catch(() => {});
+        }
+        if (openEditor) {
+            navigate({ screen: 'board', projectId: project.id, docId: doc.id });
+        } else {
+            toast(`Đã thêm ${doc.board?.code || doc.name} vào kệ ${doc.board?.location || 'A1'}`, 'ok');
+        }
+        return doc;
+    };
+
     // ===== Lưu doc =====
     const updateDoc = useCallback((doc) => {
         setDocs(prev => prev.map(d => d.id === doc.id ? doc : d));
+        if (doc.type === 'board') {
+            setBoardMarketDocs(prev => {
+                const idx = prev.findIndex(x => x.id === doc.id);
+                return idx >= 0 ? prev.map(x => x.id === doc.id ? doc : x) : [doc, ...prev];
+            });
+        }
         const timers = saveTimers.current;
         if (timers.has(doc.id)) clearTimeout(timers.get(doc.id));
         timers.set(doc.id, setTimeout(async () => {
@@ -477,6 +535,9 @@ export default function App() {
                         const idx = prev.findIndex(x => x.id === toSave.id);
                         return idx >= 0 ? prev.map(x => x.id === toSave.id ? toSave : x) : [toSave, ...prev];
                     });
+                    if (pb.isLoggedIn() && !pb.isCustomer()) {
+                        pb.syncBoardQr(toSave).catch(() => {});
+                    }
                 } else refreshProjectStats();
                 setDocs(prev => prev.map(d => d.id === toSave.id ? toSave : d));
                 markDirty('doc', toSave);
@@ -575,11 +636,17 @@ export default function App() {
     };
 
     const deleteDoc = async (id) => {
+        const deletingBoard = boardMarketDocs.find(d => d.id === id)
+            || docsRef.current.find(d => d.id === id && d.type === 'board');
         setDocs(prev => prev.filter(d => d.id !== id));
+        setBoardMarketDocs(prev => prev.filter(d => d.id !== id));
         await db.deleteDoc(id);
         refreshBoardMarketCount();
         refreshProjectStats();
         await db.addTombstone(String(id), 'doc', pb.now());
+        if (deletingBoard && pb.isLoggedIn() && !pb.isCustomer()) {
+            pb.deleteBoardQr(deletingBoard.board?.qrId || id).catch(() => {});
+        }
         toast('Đã xóa', 'ok');
         if (pb.isLoggedIn() && !pb.isCustomer()) syncAll(true);
     };
@@ -967,7 +1034,7 @@ export default function App() {
         screen = route.screen === 'plan'
             ? <PlanEditor key={currentDoc.id} doc={currentDoc} projectName={currentProject?.name || ''} onChange={updateDoc} onBack={goBack} onOpenCatalogAdmin={() => navigate({ screen: 'catalog-admin' })} onPushToSketchUp={(d) => pushTargetToSketchUp('plan', d)} />
             : route.screen === 'board'
-                ? <BoardEditor key={currentDoc.id} doc={currentDoc} onChange={updateDoc} onBack={goBack} onPushToSketchUp={(d) => pushTargetToSketchUp('board', d)} />
+                ? <BoardEditor key={currentDoc.id} doc={currentDoc} allBoards={boardMarketDocs} onChange={updateDoc} onBack={goBack} onPushToSketchUp={(d) => pushTargetToSketchUp('board', d)} />
                 : route.screen === 'cutout'
                     ? <CutoutEditor key={currentDoc.id} doc={currentDoc} projectName={currentProject?.name || ''} onChange={updateDoc} onBack={goBack} />
                     : <PhotoEditor key={currentDoc.projectId || 'photo-album'} doc={currentDoc} photos={projectPhotos} onSwitchPhoto={switchPhotoDoc} onChange={updateDoc} onBack={goBack} />;
@@ -996,8 +1063,11 @@ export default function App() {
                 projects={projects}
                 onBack={goBack}
                 onCreateBoard={createInventoryBoardDoc}
+                onQuickAddBoard={quickCreateBoardDoc}
+                onDeleteBoard={deleteDoc}
                 onOpenBoard={openMarketBoard}
                 onOpenMarket={openBoardMarket}
+                onOpenQrScanner={() => setQrScanOpen(true)}
                 onUpdateBoardDoc={updateDoc}
                 onPushToSketchUp={(d) => pushTargetToSketchUp('board', d)}
             />
@@ -1066,6 +1136,7 @@ export default function App() {
                 onOpenCatalogAdmin={() => navigate({ screen: 'catalog-admin' })}
                 onOpenBoardInventory={openBoardInventory}
                 onOpenBoardMarket={openBoardMarket}
+                onOpenQrScanner={() => setQrScanOpen(true)}
                 boardMarketCount={boardMarketCount}
                 customerInboxCount={customerInboxCount}
                 onLogin={login}
@@ -1094,6 +1165,14 @@ export default function App() {
                 open={showCustomerInbox}
                 onClose={() => setShowCustomerInbox(false)}
                 onImport={importCustomerSubmission}
+            />
+            <QrScannerModal
+                open={qrScanOpen}
+                onClose={() => setQrScanOpen(false)}
+                onOpenBoardUrl={(qid) => {
+                    setQrScanOpen(false);
+                    if (qid) setQrViewId(qid);
+                }}
             />
             <ToastHost />
         </div>

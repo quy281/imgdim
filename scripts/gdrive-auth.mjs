@@ -12,7 +12,14 @@ import { execFileSync, spawn } from 'node:child_process';
 import readline from 'node:readline/promises';
 import path from 'node:path';
 
-const PUSH_CF = process.argv.includes('--push-cf');
+const args = process.argv.slice(2);
+const PUSH_CF = args.includes('--push-cf');
+const NO_OPEN = args.includes('--no-open');
+const argVal = (f, def = '') => {
+    const i = args.indexOf(f);
+    return i >= 0 && i + 1 < args.length ? args[i + 1] : def;
+};
+const FIXED_PORT = Number(argVal('--port', 0)) || 0;
 const PAGES_PROJECT = 'imgdim';
 const WORKER_DIR = path.resolve('workers/backup-cron');
 
@@ -37,16 +44,21 @@ function putSecret(targetArgs, name, val) {
 }
 
 async function main() {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    const clientId = process.env.GDRIVE_CLIENT_ID || (await rl.question('Nhap Google OAuth Client ID: ')).trim();
-    const clientSecret = process.env.GDRIVE_CLIENT_SECRET || (await rl.question('Nhap Google OAuth Client Secret: ')).trim();
-    rl.close();
+    let clientId = process.env.GDRIVE_CLIENT_ID || '';
+    let clientSecret = process.env.GDRIVE_CLIENT_SECRET || '';
+    if (!clientId || !clientSecret) {
+        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+        if (!clientId) clientId = (await rl.question('Nhap Google OAuth Client ID: ')).trim();
+        if (!clientSecret) clientSecret = (await rl.question('Nhap Google OAuth Client Secret: ')).trim();
+        rl.close();
+    }
 
     if (!clientId || !clientSecret) {
         throw new Error('Thieu GDRIVE_CLIENT_ID hoac GDRIVE_CLIENT_SECRET (tao OAuth Desktop app trong Google Cloud Console).');
     }
 
     const codePromise = new Promise((resolve, reject) => {
+        let boundPort = FIXED_PORT;
         const srv = http.createServer((req, res) => {
             const u = new URL(req.url, 'http://127.0.0.1');
             const err = u.searchParams.get('error');
@@ -59,16 +71,16 @@ async function main() {
                 return;
             }
             if (code) {
-                res.end('<h3>Da cap quyen Google Drive Backup! Quay lai terminal de xem ket qua.</h3>');
+                res.end('<h3>Da cap quyen Google Drive Backup! Co the dong tab nay va quay lai cua so chinh.</h3>');
                 srv.close();
-                resolve({ code, redirectUri: `http://127.0.0.1:${srv.address().port}/callback` });
+                resolve({ code, redirectUri: `http://127.0.0.1:${boundPort}/callback` });
                 return;
             }
             res.end('Waiting for callback...');
         });
-        srv.listen(0, '127.0.0.1', () => {
-            const port = srv.address().port;
-            const redirectUri = `http://127.0.0.1:${port}/callback`;
+        srv.listen(FIXED_PORT, '127.0.0.1', () => {
+            boundPort = srv.address().port;
+            const redirectUri = `http://127.0.0.1:${boundPort}/callback`;
             const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
             authUrl.searchParams.set('client_id', clientId);
             authUrl.searchParams.set('redirect_uri', redirectUri);
@@ -78,7 +90,7 @@ async function main() {
             authUrl.searchParams.set('prompt', 'consent');
             console.log('\nMo trinh duyet de dang nhap Google Drive:');
             console.log(authUrl.toString(), '\n');
-            openBrowser(authUrl.toString());
+            if (!NO_OPEN) openBrowser(authUrl.toString());
         });
     });
 

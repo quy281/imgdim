@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-    AlertCircle, ArrowLeft, Box, Check, FileDown, MapPin, PackageOpen,
+    AlertCircle, ArrowLeft, Box, Camera, Check, FileDown, Grid3X3, MapPin, PackageOpen,
     Printer, RefreshCw, UploadCloud,
 } from 'lucide-react';
 import * as pb from '../lib/pb';
@@ -8,8 +8,11 @@ import { BOARD_STATUS_LABELS, WAREHOUSE_LOCATIONS, boardOutlineSvgData } from '.
 import { generateBoardDxf, boardFileName } from '../lib/boardDxf';
 import { dist } from '../lib/geometry';
 import { downloadText } from '../lib/export';
+import { fileToPhoto } from '../lib/image';
+import { formatRackDisplay, parseRackSlot } from '../lib/warehouseRack';
 import { toast } from '../ui/Toast';
 import BoardQrLabelModal from '../plan/BoardQrLabelModal';
+import RackSlotPickerModal from '../ui/RackSlotPickerModal';
 
 function BoardOutlineDiagram({ outline }) {
     const pts = Array.isArray(outline) && outline.length >= 3
@@ -69,16 +72,40 @@ export default function BoardQrViewer({ qrId, onBackToApp }) {
     const [busyAction, setBusyAction] = useState(false);
     const [locInput, setLocInput] = useState('');
     const [showLabelModal, setShowLabelModal] = useState(false);
+    const [showRackModal, setShowRackModal] = useState(false);
+    const [warehouseBoards, setWarehouseBoards] = useState([]);
+    const [queuedBanner, setQueuedBanner] = useState(false);
+    const [autoEnqueueOpen, setAutoEnqueueOpen] = useState(() => localStorage.getItem('ks_qr_open_auto_enqueue') === '1');
+    const photoInputRef = useRef(null);
 
     const isStaffLoggedIn = pb.isLoggedIn() && !pb.isCustomer();
+
+    const refreshWarehouseSlots = async () => {
+        if (!isStaffLoggedIn) return;
+        try {
+            const bridge = await pb.fetchSketchupBridge();
+            if (Array.isArray(bridge?.boards)) {
+                setWarehouseBoards(bridge.boards);
+            }
+        } catch { /* ignore */ }
+    };
 
     const loadBoard = async () => {
         setLoading(true);
         setErr('');
+        setQueuedBanner(false);
         try {
             const res = await pb.fetchPublicBoardQr(qrId);
             setBoardMeta(res);
             setLocInput(res.location || 'A1');
+            const sp = new URLSearchParams(window.location.search);
+            const forceAuto = sp.get('autoqueue') === '1' || sp.get('enqueue') === '1';
+            if (isStaffLoggedIn && res?.doc_id && (forceAuto || localStorage.getItem('ks_qr_open_auto_enqueue') === '1')) {
+                pb.enqueueSketchUp('board', res.doc_id, '', res.code).then(() => {
+                    setQueuedBanner(true);
+                    toast(`Đã tự động đưa "${res.code}" vào hàng chờ tải xuống SketchUp!`, 'ok');
+                }).catch(() => {});
+            }
         } catch (e) {
             setErr(e.message || 'Không tải được hồ sơ tấm ván');
         } finally {
@@ -125,6 +152,7 @@ export default function BoardQrViewer({ qrId, onBackToApp }) {
         setBusyAction(true);
         try {
             await pb.enqueueSketchUp('board', boardMeta.doc_id, '', boardMeta.code);
+            setQueuedBanner(true);
             toast('Đã gửi tấm ván vào hàng chờ SketchUp — mở SketchUp bấm Nhận từ Cloud là đặt vào ngay!', 'ok');
         } catch (e) {
             toast('Không gửi được: ' + e.message, 'err');
@@ -133,20 +161,36 @@ export default function BoardQrViewer({ qrId, onBackToApp }) {
         }
     };
 
-    const handleUpdateStatus = async (nextStatus, nextLocation) => {
+    const handleUpdateStatus = async (nextStatus, nextLocation, nextPhoto) => {
         if (!isStaffLoggedIn || !boardMeta) return;
         setBusyAction(true);
         try {
-            const updated = await pb.updateBoardQrStatus(qrId, {
+            const payload = {
                 market_status: nextStatus || boardMeta.market_status,
                 location: nextLocation ?? locInput,
-            });
+            };
+            if (nextPhoto !== undefined) payload.photo_data_url = nextPhoto;
+            const updated = await pb.updateBoardQrStatus(qrId, payload);
             setBoardMeta(updated);
-            toast('Đã cập nhật trạng thái Kho Ván', 'ok');
+            if (updated?.location) setLocInput(updated.location);
+            toast(nextPhoto !== undefined ? 'Đã cập nhật ảnh thực tế Kho Ván' : 'Đã cập nhật Kho Ván', 'ok');
+            refreshWarehouseSlots();
         } catch (e) {
             toast('Lỗi cập nhật: ' + e.message, 'err');
         } finally {
             setBusyAction(false);
+        }
+    };
+
+    const handlePickPhoto = async (e) => {
+        const file = e.target.files?.[0];
+        e.target.value = '';
+        if (!file) return;
+        try {
+            const p = await fileToPhoto(file);
+            await handleUpdateStatus(boardMeta?.market_status, locInput, p.thumb);
+        } catch (err) {
+            toast('Không đọc được ảnh chụp: ' + err.message, 'err');
         }
     };
 
@@ -222,6 +266,20 @@ export default function BoardQrViewer({ qrId, onBackToApp }) {
                         <div><span>Diện tích / Vân</span><b>{boardMeta.area_m2} m² · {boardMeta.grain === 'cross' ? 'Vân ngang' : 'Vân dọc'}</b></div>
                     </div>
 
+                    {boardMeta.description && (
+                        <div className="qr-scan-desc" style={{ marginBottom: 12 }}>
+                            {boardMeta.description}
+                        </div>
+                    )}
+
+                    {queuedBanner && (
+                        <div className="qr-scan-result is-queued" style={{ marginBottom: 12, padding: '8px 10px' }}>
+                            <span className="qr-scan-badge ok">
+                                <Check size={14} /> ĐÃ ĐƯA VÀO HÀNG CHỜ TẢI XUỐNG SKETCHUP
+                            </span>
+                        </div>
+                    )}
+
                     <div className="qr-cad-box">
                         <BoardOutlineDiagram outline={boardMeta.outline} />
                     </div>
@@ -252,6 +310,19 @@ export default function BoardQrViewer({ qrId, onBackToApp }) {
 
                 {isStaffLoggedIn && (
                     <div className="qr-viewer-card mkg-folder-card" style={{ marginTop: 12 }}>
+                        <label className="qr-scan-toggle" style={{ marginBottom: 12 }}>
+                            <input
+                                type="checkbox"
+                                checked={autoEnqueueOpen}
+                                onChange={(e) => {
+                                    const on = e.target.checked;
+                                    setAutoEnqueueOpen(on);
+                                    localStorage.setItem('ks_qr_open_auto_enqueue', on ? '1' : '0');
+                                    toast(on ? 'Sẽ tự đẩy vào hàng chờ SketchUp mỗi khi quét mở QR' : 'Đã tắt tự đẩy hàng chờ khi mở link QR', 'ok');
+                                }}
+                            />
+                            <span>Tự động nhảy vào <b>Hàng chờ SketchUp</b> khi quét QR mở trang này</span>
+                        </label>
                         <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 10, display: 'flex', alignItems: 'center', gap: 6 }}>
                             <PackageOpen size={16} style={{ color: 'var(--blue)' }} />
                             Cập nhật nhanh Kho Ván
@@ -261,27 +332,62 @@ export default function BoardQrViewer({ qrId, onBackToApp }) {
                                 type="text"
                                 value={locInput}
                                 onChange={e => setLocInput(e.target.value)}
-                                placeholder="Vị trí kho (A1, A2...)"
+                                placeholder="Nhập tay vị trí (A-4b, B2...)"
                             />
                             <button
                                 type="button"
                                 className="btn"
                                 disabled={busyAction}
-                                onClick={() => handleUpdateStatus(boardMeta.market_status, locInput)}
+                                onClick={() => {
+                                    const p = parseRackSlot(locInput);
+                                    const clean = p.isStandard ? p.canonical : String(locInput || '').trim();
+                                    if (!clean) return;
+                                    setLocInput(clean);
+                                    handleUpdateStatus(boardMeta.market_status, clean);
+                                }}
                             >
-                                <Check size={14} /> Lưu vị trí
+                                <Check size={14} /> Lưu
+                            </button>
+                            <button
+                                type="button"
+                                className="btn btn-primary"
+                                disabled={busyAction}
+                                onClick={() => {
+                                    refreshWarehouseSlots();
+                                    setShowRackModal(true);
+                                }}
+                            >
+                                <Grid3X3 size={14} /> Kệ 12 ô
+                            </button>
+                        </div>
+                        <input
+                            ref={photoInputRef}
+                            type="file"
+                            accept="image/*"
+                            style={{ display: 'none' }}
+                            onChange={handlePickPhoto}
+                        />
+                        <div className="qr-staff-row" style={{ marginBottom: 10 }}>
+                            <button
+                                type="button"
+                                className="btn"
+                                style={{ width: '100%' }}
+                                disabled={busyAction}
+                                onClick={() => photoInputRef.current?.click()}
+                            >
+                                <Camera size={15} /> {boardMeta.photo_data_url ? 'Chụp / Đổi ảnh thực tế tấm ván' : 'Thêm ảnh thực tế tấm ván'}
                             </button>
                         </div>
                         <div className="chip-preset-row" style={{ marginBottom: 10 }}>
-                            {WAREHOUSE_LOCATIONS.map(locOpt => (
+                            {WAREHOUSE_LOCATIONS.slice(0, 12).map(locOpt => (
                                 <button
                                     key={locOpt}
                                     type="button"
                                     disabled={busyAction}
-                                    className={`chip ${locText.toUpperCase() === locOpt ? 'on' : ''}`}
+                                    className={`chip ${parseRackSlot(locText).canonical.toUpperCase() === locOpt ? 'on' : ''}`}
                                     onClick={() => { setLocInput(locOpt); handleUpdateStatus(boardMeta.market_status, locOpt); }}
                                 >
-                                    {locOpt}
+                                    {formatRackDisplay(locOpt)}
                                 </button>
                             ))}
                         </div>
@@ -310,6 +416,18 @@ export default function BoardQrViewer({ qrId, onBackToApp }) {
                 open={showLabelModal}
                 onClose={() => setShowLabelModal(false)}
                 presetMeta={boardMeta}
+            />
+            <RackSlotPickerModal
+                open={showRackModal}
+                onClose={() => setShowRackModal(false)}
+                value={locInput || boardMeta.location || 'A1'}
+                thickness={boardMeta.thickness || 18}
+                boards={warehouseBoards.length ? warehouseBoards : [boardMeta]}
+                excludeId={boardMeta.qr_id || boardMeta.doc_id}
+                onSelect={(nextLoc) => {
+                    setLocInput(nextLoc);
+                    handleUpdateStatus(boardMeta.market_status, nextLoc);
+                }}
             />
         </div>
     );

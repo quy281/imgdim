@@ -5,6 +5,7 @@ import {
     MessageSquareText, Settings2, Trash2, X, Pencil, FlipHorizontal2, Image as ImageIcon, FileDown,
     ClipboardList, Check, Sofa, RotateCw, Maximize2, LayoutTemplate, Frame, Columns3,
     MapPin, Box, Move, Boxes, FileSpreadsheet, RefreshCw, Lock, Unlock,
+    Bluetooth, CheckSquare, Calculator, Scissors, LayoutGrid, Compass, Layers,
 } from 'lucide-react';
 import PlanGrid from '../plan/PlanGrid';
 import RoomFloorsLayer from '../plan/RoomFloorsLayer';
@@ -39,7 +40,18 @@ import {
     applyOpeningVertical, applyCeilingHeight,
     columnTargetAt, columnSizeFromDrag, insertCornerColumn, insertWallColumn, resolveColumnTarget,
     columnParts, resizeColumn, removeColumn, COLUMN_DEFAULT,
+    computeNodeLabels,
 } from '../lib/geometry';
+import { subscribeLaser, getBufferedLaserReading } from '../lib/bluetoothLaser';
+import StairSectionModal from '../plan/StairSectionModal';
+import {
+    LaserMeterModal,
+    SummaryModal,
+    BoqModal,
+    CornerAnglesModal,
+    RoomFinishesModal,
+    RoomArrangeModal,
+} from '../plan/PlanToolsModals';
 import {
     addWallSegment, deleteWall, moveNode, renameRoom, setRoomFloorMaterial, recomputeRooms,
     addOpening, removeOpening, updateOpening, insertTemplate, unlockWallSegments,
@@ -119,6 +131,20 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
             return [0, 90, 180, 270].includes(v) ? v : 0;
         } catch { return 0; }
     });
+    const [dimLevel, setDimLevel] = useState(2); // 0=Ẩn, 1=Tường, 2=Chia đoạn cửa, 3=Phủ bì ngoài
+    const [seqState, setSeqState] = useState(null); // { wallIds, index } khi Đo lần lượt
+    const [continuousMode, setContinuousMode] = useState(false);
+    const [continuousKind, setContinuousKind] = useState(null);
+    const [laserState, setLaserState] = useState({ status: 'disconnected', lastReading: null });
+    const [showLaserModal, setShowLaserModal] = useState(false);
+    const [showSummaryModal, setShowSummaryModal] = useState(false);
+    const [showBoqModal, setShowBoqModal] = useState(false);
+    const [showStairModal, setShowStairModal] = useState(false);
+    const [showArrangeModal, setShowArrangeModal] = useState(false);
+    const [angleRoom, setAngleRoom] = useState(null);
+    const [finishRoom, setFinishRoom] = useState(null);
+
+    useEffect(() => subscribeLaser(setLaserState), []);
 
     const toggleDefaultFurnRotLock = () => {
         setFurnRotLock(prev => {
@@ -309,6 +335,8 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         setModeRaw(m);
         setSel(null);
         setFurnEditId(null);
+        setContinuousKind(null);
+        setSeqState(null);
         setSnapGuides([]);
         setPreview(null);
         setOpeningSheet(null);
@@ -430,12 +458,107 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         return next;
     };
 
-    const addFurniture = (key) => {
+    const openSeqAtIndex = (wallIds, nextIdx, planArg) => {
+        const plan = planArg || docRef.current.plan;
+        if (!wallIds?.length) {
+            setSeqState(null);
+            setNumpad(null);
+            toast('Chưa có tường nào để đo', 'err');
+            return;
+        }
+        const safeIdx = nextIdx < 0 ? wallIds.length - 1 : nextIdx;
+        if (safeIdx >= wallIds.length) {
+            setSeqState(null);
+            setNumpad(null);
+            toast('Đã hoàn thành đo lần lượt các tường!', 'ok');
+            return;
+        }
+        const wallId = wallIds[safeIdx];
+        const wall = plan.walls.find(w => w.id === wallId);
+        if (!wall) {
+            openSeqAtIndex(wallIds, safeIdx + 1, plan);
+            return;
+        }
+        const a = plan.nodes.find(n => n.id === wall.a);
+        const b = plan.nodes.find(n => n.id === wall.b);
+        if (!a || !b) {
+            openSeqAtIndex(wallIds, safeIdx + 1, plan);
+            return;
+        }
+        setSeqState({ wallIds, index: safeIdx });
+        const labels = computeNodeLabels(plan);
+        const wallName = `${labels.get(wall.a) || '?'}–${labels.get(wall.b) || '?'}`;
+        const cur = Math.round(dist(a, b));
+        setNumpad({
+            title: `Đo tường ${wallName}`,
+            initial: cur,
+            hint: !plan.calibrated
+                ? 'Lần nhập đầu tiên: toàn bộ hình sẽ scale theo tỉ lệ này'
+                : 'Đo mặt trong góc tới góc · bắn Laser để tự nhảy sang tường kế tiếp',
+            autoSubmitOnLaser: true,
+            keepOpenOnSeq: true,
+            seqInfo: {
+                index: safeIdx,
+                total: wallIds.length,
+                wallName,
+                onPrev: () => openSeqAtIndex(wallIds, safeIdx - 1, docRef.current.plan),
+                onSkip: () => openSeqAtIndex(wallIds, safeIdx + 1, docRef.current.plan),
+            },
+            onOK: (val) => {
+                const p = docRef.current.plan;
+                let updatedPlan;
+                if (!p.calibrated) {
+                    const { plan: scaled } = scaleAllWalls(p, wallId, val);
+                    updatedPlan = recomputeRooms(scaled);
+                    commit(updatedPlan, undefined);
+                    toast('Đã hiệu chỉnh tỉ lệ toàn mặt bằng', 'ok');
+                } else {
+                    const { plan: resized, warning } = applyWallLength(p, wallId, val);
+                    updatedPlan = recomputeRooms(resized);
+                    commit(updatedPlan, undefined);
+                    if (warning) toast(warning);
+                }
+                openSeqAtIndex(wallIds, safeIdx + 1, updatedPlan);
+            },
+        });
+    };
+
+    const startSeqMeasure = (startWallId = null) => {
+        const plan = docRef.current.plan;
+        const walls = (plan.walls || []).filter(w => !w.column);
+        if (!walls.length) {
+            toast('Chưa có tường nào để đo', 'err');
+            return;
+        }
+        const unmeasured = walls.filter(w => !w.edited).map(w => w.id);
+        const measured = walls.filter(w => w.edited).map(w => w.id);
+        const ordered = startWallId
+            ? [startWallId, ...walls.filter(w => w.id !== startWallId).map(w => w.id)]
+            : [...unmeasured, ...measured];
+        setModeRaw('select');
+        setSel(null);
+        openSeqAtIndex(ordered, 0, plan);
+    };
+
+    const addFurniture = (key, ptOverride = null) => {
+        const cat = catalogItem(key);
+        const isPointDrop = ptOverride && typeof ptOverride === 'object' && Number.isFinite(ptOverride.x);
+        const isCenterImmediate = ptOverride === 'center';
+        if (continuousMode && !isPointDrop && !isCenterImmediate) {
+            setContinuousKind(key);
+            setModeRaw('select');
+            setSel(null);
+            if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                setShowFurnPicker(false);
+            }
+            toast(`Đang bật Đặt liên tiếp "${cat?.name || key}" — chạm nhiều điểm trên mặt bằng`, 'ok');
+            return;
+        }
         const { w, d, h, z } = defaultSize(key, docRef.current.settings);
         const dockOffset = (showFurnPicker && stageSize.width >= 768) ? 176 : 0;
         const viewCenterX = stageSize.width / 2 + dockOffset;
-        const cx = view ? (viewCenterX - view.x) / view.scale : 0;
-        const cy = view ? (stageSize.height / 2 - view.y) / view.scale : 0;
+        const cx = isPointDrop ? ptOverride.x : (view ? (viewCenterX - view.x) / view.scale : 0);
+        const cy = isPointDrop ? ptOverride.y : (view ? (stageSize.height / 2 - view.y) / view.scale : 0);
         const raw = {
             id: genId('f'),
             kind: key,
@@ -448,7 +571,6 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
             rot: furnRotLock ? furnInsertRot : 0,
             ...(furnRotLock ? { rotLock: true } : {}),
         };
-        const cat = catalogItem(key);
         const res = snapFurnitureSmart(docRef.current.plan, furnList(), raw, {
             scale: view?.scale || 0.1,
             wallTol: Math.max(850, 110 / (view?.scale || 1)),
@@ -456,15 +578,17 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         });
         const placed = { ...raw, x: res.x, y: res.y, rot: res.rot };
         commit(undefined, undefined, [...furnList(), placed]);
-        if (typeof window !== 'undefined' && window.innerWidth < 768) {
+        if (typeof window !== 'undefined' && window.innerWidth < 768 && !ptOverride) {
             setShowFurnPicker(false);
         }
         setModeRaw('select');
         setSel({ kind: 'furniture', id: placed.id });
-        toast(
-            `${cat?.name || 'Nội thất'}${furnRotLock ? ` (Khoá xoay ${placed.rot || 0}°)` : ''} — kéo để magnet, bấm "Chỉnh sửa" để co giãn 4 chiều`,
-            'ok'
-        );
+        if (!ptOverride) {
+            toast(
+                `${cat?.name || 'Nội thất'}${furnRotLock ? ` (Khoá xoay ${placed.rot || 0}°)` : ''} — kéo để magnet, bấm "Chỉnh sửa" để co giãn 4 chiều`,
+                'ok'
+            );
+        }
     };
 
     const rotateFurniture = (item) => {
@@ -752,6 +876,10 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
             return;
         }
         if (mode === 'select' || mode === 'column') {
+            if (mode === 'select' && continuousKind) {
+                addFurniture(continuousKind, w);
+                return;
+            }
             setSel(null);
             setFurnEditId(null);
             setOpeningSheet(null);
@@ -974,7 +1102,7 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
 
     // ===== Derived =====
     const settings = doc.settings || {};
-    const planTheme = settings.planTheme === 'cad' ? 'cad' : 'presentation';
+    const planTheme = settings.planTheme === 'presentation' ? 'presentation' : 'cad';
     const setPlanTheme = (theme) => {
         onChange({ ...docRef.current, settings: { ...(docRef.current.settings || {}), planTheme: theme } });
     };
@@ -990,15 +1118,22 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
     const selFurn = sel?.kind === 'furniture' ? (doc.furniture || []).find(f => f.id === sel.id) : null;
     const has3DContent = doc.plan.walls.length > 0 || (doc.furniture || []).length > 0;
     const isEditingFurn = !!(selFurn && furnEditId === selFurn.id);
+    const activeSeqWallId = seqState ? seqState.wallIds[seqState.index] : null;
+    const activeNodeId = chain?.anchor?.nodeId || (sel?.kind === 'wall' ? doc.plan.walls.find(w => w.id === sel.id)?.b : null);
+    const laserBuffered = !!getBufferedLaserReading();
 
     const bannerText = () => {
+        if (continuousKind) {
+            const cat = catalogItem(continuousKind);
+            return `Đặt liên tiếp "${cat?.name || continuousKind}" · Chạm các vị trí trên mặt bằng · bấm ✓ Xong để thoát`;
+        }
         if (isEditingFurn) {
             return 'Kéo 4 nút xanh Trái · Phải · Trước · Sau để scale (cạnh đối diện cố định) · Chạm nút để nhập số';
         }
         if (mode === 'draw') return chain
             ? 'Chạm điểm tiếp theo · chạm vào điểm cũ để khép phòng'
             : 'Chạm để đặt điểm bắt đầu tường';
-        if (mode === 'editKT') return 'Chạm tường để nhập số đo laser · nhãn đỏ = đã nhập';
+        if (mode === 'editKT') return 'Chạm tường để nhập số đo laser · hoặc bấm Đo lần lượt';
         if (mode === 'door') return `Chạm vào tường để đặt cửa đi (${settings.doorWidth || 900}mm)`;
         if (mode === 'window') return `Chạm vào tường để đặt cửa sổ (${settings.windowWidth || 1200}mm)`;
         if (mode === 'column') return colDrag
@@ -1007,7 +1142,7 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         if (mode === 'furniture') return 'Chọn món trong thư viện để đặt vào phòng';
         if (mode === 'note') return 'Chạm vào vị trí cần ghi chú';
         return doc.plan.walls.length
-            ? 'Chạm đối tượng để chọn · kéo nội thất tự magnet tường & đồ kề'
+            ? 'Chạm tường/nhãn để chọn · kéo nội thất tự magnet tường & đồ kề'
             : 'Bấm "Tường" bên dưới để bắt đầu vẽ mặt bằng';
     };
 
@@ -1021,6 +1156,23 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                     <div className={`hdr-sub doc-location ${hasLocation(doc) ? 'on' : ''}`}>
                         <MapPin size={12} /> {hasLocation(doc) ? formatLocation(doc.location) : 'Lấy vị trí'}
                     </div>
+                </button>
+                <button
+                    className="icon-btn"
+                    title="Kết nối Thước Laser Bluetooth (Leica / Bosch)"
+                    style={laserState.status === 'connected' ? { color: '#059669', background: '#ecfdf5' } : laserBuffered ? { color: '#0284c7', background: '#f0f9ff' } : {}}
+                    onClick={() => setShowLaserModal(true)}
+                >
+                    <Bluetooth size={19} />
+                    {(laserState.status === 'connected' || laserBuffered) && (
+                        <span style={{ position: 'absolute', top: 5, right: 5, width: 7, height: 7, borderRadius: '50%', background: laserState.status === 'connected' ? '#10b981' : '#0284c7' }} />
+                    )}
+                </button>
+                <button className="icon-btn" title="Tổng kết khảo sát & Kiểm tra sai số" onClick={() => setShowSummaryModal(true)}>
+                    <CheckSquare size={19} />
+                </button>
+                <button className="icon-btn" title="Dự toán & Bảng giá" onClick={() => setShowBoqModal(true)}>
+                    <Calculator size={19} />
                 </button>
                 <button className="icon-btn" style={{ opacity: canUndo ? 1 : .3 }} onClick={undo}><Undo2 size={20} /></button>
                 <button className="icon-btn" style={{ opacity: canRedo ? 1 : .3 }} onClick={redo}><Redo2 size={20} /></button>
@@ -1066,6 +1218,8 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                     <Room3DView
                         doc={doc}
                         initialRoomId={room3dTarget}
+                        onEditWall={(wallId) => openWallNumPad(wallId)}
+                        onQuickAddItem={(kind) => addFurniture(kind, 'center')}
                         onClose={() => setRoom3dTarget(null)}
                     />
                 </Suspense>
@@ -1075,8 +1229,29 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
             <div className={`mode-banner ${isEditingFurn ? 'furn-edit' : mode}`}>
                 <span>{bannerText()}</span>
                 <span className="spacer" />
-                {mode === 'select' && has3DContent && (
+                {continuousKind && (
+                    <button className="banner-btn solid" onClick={() => setContinuousKind(null)}>✓ Xong đặt liên tiếp</button>
+                )}
+                {mode === 'editKT' && doc.plan.walls.length > 0 && (
+                    <button className="banner-btn solid" onClick={() => startSeqMeasure()}>
+                        <Ruler size={13} /> Đo lần lượt tất cả
+                    </button>
+                )}
+                {mode === 'select' && !continuousKind && has3DContent && (
                     <>
+                        {doc.plan.walls.length > 0 && (
+                            <button className="banner-btn" onClick={() => startSeqMeasure()} title="Đo lần lượt từng tường kèm thước laser">
+                                <Ruler size={13} /> Đo lần lượt
+                            </button>
+                        )}
+                        <button className="banner-btn" onClick={() => setShowStairModal(true)} title="Mặt cắt gầm cầu thang">
+                            <Scissors size={13} /> Mặt cắt
+                        </button>
+                        {doc.plan.walls.length > 0 && (
+                            <button className="banner-btn" onClick={() => setShowArrangeModal(true)} title="Sắp xếp & ghép các cụm phòng">
+                                <LayoutGrid size={13} /> Sắp xếp
+                            </button>
+                        )}
                         <button className="banner-btn" onClick={() => setShowLayoutModal(true)}>
                             <FileSpreadsheet size={14} /> Layout KT
                         </button>
@@ -1119,6 +1294,9 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                                 plan={doc.plan} scale={view.scale} sel={sel}
                                 listening={listening} showHandles={mode === 'select'}
                                 themeMode={planTheme}
+                                dimLevel={dimLevel}
+                                activeSeqWallId={activeSeqWallId}
+                                activeNodeId={activeNodeId}
                                 onWallTap={onWallTap}
                                 onLabelTap={(id) => openWallNumPad(id)}
                                 onOpeningTap={onOpeningTap}
@@ -1162,7 +1340,7 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                             </Group>
                             {mode === 'draw' && (
                                 <DrawPreview anchor={chain?.anchor} preview={preview}
-                                    thickness={settings.thickness || 110} scale={view.scale} />
+                                    thickness={settings.thickness || 110} scale={view.scale} plan={doc.plan} />
                             )}
                             {mode === 'column' && colDrag && (
                                 <ColumnPreview target={colDrag.target} a={colDrag.a} b={colDrag.b}
@@ -1286,21 +1464,36 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                     </button>
                 )}
 
-                <div className="canvas-theme-hud mkg-segmented" role="group" aria-label="Kiểu hiển thị bản vẽ">
-                    <button
-                        type="button"
-                        className={`mkg-segmented-tab ${planTheme !== 'cad' ? 'active' : ''}`}
-                        onClick={() => setPlanTheme('presentation')}
-                    >
-                        Trình bày
-                    </button>
-                    <button
-                        type="button"
-                        className={`mkg-segmented-tab ${planTheme === 'cad' ? 'active' : ''}`}
-                        onClick={() => setPlanTheme('cad')}
-                    >
-                        CAD
-                    </button>
+                <div className="canvas-top-right-hud">
+                    <div className="canvas-dim-hud mkg-segmented" role="group" aria-label="Mức hiển thị kích thước">
+                        {[0, 1, 2, 3].map(lv => (
+                            <button
+                                key={lv}
+                                type="button"
+                                className={`mkg-segmented-tab ${dimLevel === lv ? 'active' : ''}`}
+                                onClick={() => setDimLevel(lv)}
+                                title={lv === 0 ? 'Ẩn DIM tường' : lv === 1 ? 'DIM 1: Kích thước tường' : lv === 2 ? 'DIM 2: Tường + chia đoạn cửa' : 'DIM 3: Tường + chia đoạn + phủ bì tổng'}
+                            >
+                                DIM {lv}
+                            </button>
+                        ))}
+                    </div>
+                    <div className="canvas-theme-hud mkg-segmented" role="group" aria-label="Kiểu hiển thị bản vẽ">
+                        <button
+                            type="button"
+                            className={`mkg-segmented-tab ${planTheme === 'cad' ? 'active' : ''}`}
+                            onClick={() => setPlanTheme('cad')}
+                        >
+                            Kỹ thuật
+                        </button>
+                        <button
+                            type="button"
+                            className={`mkg-segmented-tab ${planTheme !== 'cad' ? 'active' : ''}`}
+                            onClick={() => setPlanTheme('presentation')}
+                        >
+                            Trình bày
+                        </button>
+                    </div>
                 </div>
 
                 {/* Docked / Floating 5D+ Library Panel */}
@@ -1316,6 +1509,15 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                     onToggleRotLock={toggleDefaultFurnRotLock}
                     furnInsertRot={furnInsertRot}
                     onPickInsertRot={pickFurnInsertRot}
+                    continuousMode={continuousMode}
+                    onToggleContinuous={() => {
+                        setContinuousMode(v => {
+                            const next = !v;
+                            if (!next) setContinuousKind(null);
+                            toast(next ? 'Bật Đặt liên tiếp: chọn mẫu rồi chạm nhiều điểm trên mặt bằng' : 'Đã tắt Đặt liên tiếp', 'ok');
+                            return next;
+                        });
+                    }}
                     showFurnDims={planTheme === 'cad' ? settings.showFurnDims !== false : settings.showFurnDims === true}
                     onToggleShowFurnDims={() => {
                         const cur = planTheme === 'cad' ? settings.showFurnDims !== false : settings.showFurnDims === true;
@@ -1391,15 +1593,94 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
             </div>
 
             {/* ===== Sheets ===== */}
-            <NumPad cfg={numpad} onClose={() => setNumpad(null)} />
+            <NumPad cfg={numpad} onClose={() => { setNumpad(null); setSeqState(null); }} />
             <TextSheet cfg={textSheet} onClose={() => setTextSheet(null)} />
             <ChecklistSheet cfg={checklistSheet} onClose={() => setChecklistSheet(null)} />
             <Confirm cfg={confirm} onClose={() => setConfirm(null)} />
+
+            <LaserMeterModal open={showLaserModal} onClose={() => setShowLaserModal(false)} />
+            <SummaryModal
+                open={showSummaryModal}
+                doc={doc}
+                onJumpToWall={(wallId) => startSeqMeasure(wallId)}
+                onOpenBoq={() => setShowBoqModal(true)}
+                onClose={() => setShowSummaryModal(false)}
+            />
+            <BoqModal
+                open={showBoqModal}
+                doc={doc}
+                projectName={projectName}
+                onUpdateDoc={(nextDoc) => onChange(nextDoc)}
+                onClose={() => setShowBoqModal(false)}
+            />
+            <StairSectionModal
+                open={showStairModal}
+                doc={doc}
+                onSaveSection={(sec) => {
+                    const prevSecs = docRef.current.stairSections || [];
+                    const nextSecs = [sec, ...prevSecs.filter(s => s.id !== sec.id)];
+                    let nextFurn = docRef.current.furniture || [];
+                    if (sec.stairFurnId) {
+                        nextFurn = nextFurn.map(f => f.id === sec.stairFurnId ? { ...f, d: sec.runMm, h: sec.heightMm } : f);
+                    }
+                    onChange({ ...docRef.current, stairSections: nextSecs, furniture: nextFurn, updatedAt: Date.now() });
+                    toast('Đã lưu mặt cắt gầm thang & đồng bộ mặt bằng', 'ok');
+                }}
+                onClose={() => setShowStairModal(false)}
+            />
+            <CornerAnglesModal
+                open={!!angleRoom}
+                plan={doc.plan}
+                room={angleRoom}
+                onApplyPlan={(nextPlan) => commit(nextPlan, undefined)}
+                onClose={() => setAngleRoom(null)}
+            />
+            <RoomFinishesModal
+                open={!!finishRoom}
+                plan={doc.plan}
+                settings={settings}
+                room={finishRoom}
+                onCommitFinish={(nextPlan) => commit(nextPlan, undefined)}
+                onAddAutoLights={(items, rName) => {
+                    commit(undefined, undefined, [...furnList(), ...items]);
+                    toast(`Đã rải ${items.length} đèn trần vào ${rName}`, 'ok');
+                }}
+                onClose={() => setFinishRoom(null)}
+            />
+            <RoomArrangeModal
+                open={showArrangeModal}
+                plan={doc.plan}
+                furniture={doc.furniture || []}
+                onApply={(nextPlan, nextFurn) => commit(nextPlan, undefined, nextFurn)}
+                onClose={() => setShowArrangeModal(false)}
+            />
 
             {/* Room menu */}
             <Sheet open={!!roomMenu} onClose={() => setRoomMenu(null)}
                 title={roomMenu?.name || 'Phòng'}
                 sub={roomMenu ? `${(roomMenu.area / 1e6).toFixed(1)} m² · chu vi ${(roomMenu.perimeter / 1000).toFixed(1)} m (tim tường)` : ''}>
+                <button className="sheet-row" onClick={() => {
+                    const r = roomMenu;
+                    setRoomMenu(null);
+                    setFinishRoom(r);
+                }}>
+                    <Layers size={19} style={{ color: '#0284c7' }} />
+                    <div style={{ flex: 1 }}>
+                        Trần · Vật liệu sàn · Mã sơn &amp; Rải đèn
+                        <div className="sub">Chỉnh cao trần, loại trần, len chân tường &amp; rải đèn tự động</div>
+                    </div>
+                </button>
+                <button className="sheet-row" onClick={() => {
+                    const r = roomMenu;
+                    setRoomMenu(null);
+                    setAngleRoom(r);
+                }}>
+                    <Compass size={19} style={{ color: '#d97706' }} />
+                    <div style={{ flex: 1 }}>
+                        Chỉnh góc tường xiên (A, B, C…)
+                        <div className="sub">Nhập góc độ từng đỉnh cho phòng không vuông hoặc đưa về 90°</div>
+                    </div>
+                </button>
                 <button className="sheet-row" onClick={() => {
                     const r = roomMenu;
                     setRoomMenu(null);

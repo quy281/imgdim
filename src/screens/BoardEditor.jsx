@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Stage, Layer, Line, Text, Circle, Group, Rect } from 'react-konva';
 import {
-    ArrowLeft, FileDown, Info, Maximize2, PackageOpen, PenLine, QrCode, RotateCw,
-    Save, Settings2, Store, UploadCloud,
+    ArrowLeft, Camera, FileDown, Info, Maximize2, PackageOpen, PenLine, QrCode, RotateCw,
+    Save, Settings2, Store, Trash2, UploadCloud,
 } from 'lucide-react';
 import BoardQrLabelModal from '../plan/BoardQrLabelModal';
-import { WAREHOUSE_LOCATIONS } from '../lib/boardQr';
+import RackSlotPickerModal from '../ui/RackSlotPickerModal';
+import { formatRackDisplay } from '../lib/warehouseRack';
 import PlanGrid from '../plan/PlanGrid';
 import Sheet from '../ui/Sheet';
 import NumPad from '../ui/NumPad';
@@ -107,10 +108,12 @@ const resizeOpenPathSegment = (path, idx, newLen) => {
         : p);
 };
 
-export default function BoardEditor({ doc, onChange, onBack, onPushToSketchUp }) {
+export default function BoardEditor({ doc, allBoards = [], onChange, onBack, onPushToSketchUp }) {
     const docRef = useRef(doc);
     useEffect(() => { docRef.current = doc; }, [doc]);
     const [showQrModal, setShowQrModal] = useState(false);
+    const [rackPickerOpen, setRackPickerOpen] = useState(false);
+    const boardPhotoRef = useRef(null);
 
     const [mode, setMode] = useState((doc.board?.outline || []).length ? 'select' : 'free');
     const [selSeg, setSelSeg] = useState(null);
@@ -266,6 +269,23 @@ export default function BoardEditor({ doc, onChange, onBack, onPushToSketchUp })
             photoThumb: cur.market?.photoThumb || '',
         });
         setShowMarket(true);
+    };
+
+    const pickBoardPhoto = async (e) => {
+        const file = e.target.files?.[0];
+        e.target.value = '';
+        if (!file) return;
+        try {
+            const photo = await fileToPhoto(file);
+            saveMeta({
+                photoThumb: photo.thumb,
+                ...(docRef.current?.board?.market ? { market: { ...docRef.current.board.market, photoThumb: photo.thumb } } : null),
+            });
+            toast('Đã cập nhật ảnh thực tế tấm ván', 'ok');
+        } catch (err) {
+            console.warn('board photo:', err);
+            toast('Không đọc được ảnh chụp', 'err');
+        }
     };
 
     const pickMarketPhoto = async (e) => {
@@ -600,15 +620,50 @@ export default function BoardEditor({ doc, onChange, onBack, onPushToSketchUp })
                     <Info size={19} style={{ color: 'var(--violet)' }} />
                     <div style={{ flex: 1 }}>Màu<div className="sub">{board.color || 'Chưa nhập'}</div></div>
                 </button>
-                <button className="sheet-row" onClick={() => setTextSheet({
-                    title: 'Vị trí kho',
-                    initial: board.location || 'A1',
-                    placeholder: 'A1, A2...',
-                    presets: WAREHOUSE_LOCATIONS,
-                    onOK: (location) => saveMeta({ location }),
-                })}>
+                <button className="sheet-row" onClick={() => setRackPickerOpen(true)}>
                     <PackageOpen size={19} style={{ color: 'var(--ok)' }} />
-                    <div style={{ flex: 1 }}>Vị trí kho<div className="sub">{board.location || 'Chưa nhập'}</div></div>
+                    <div style={{ flex: 1 }}>
+                        Vị trí kho (Kệ A · B · C)
+                        <div className="sub">{board.location ? `${formatRackDisplay(board.location)} (${board.location})` : 'Chưa nhập'}</div>
+                    </div>
+                </button>
+                <input
+                    ref={boardPhotoRef}
+                    type="file"
+                    accept="image/*"
+                    style={{ display: 'none' }}
+                    onChange={pickBoardPhoto}
+                />
+                <button className="sheet-row" onClick={() => boardPhotoRef.current?.click()}>
+                    {board.photoThumb || board.market?.photoThumb ? (
+                        <img className="market-photo-mini" src={board.photoThumb || board.market?.photoThumb} alt="Ảnh ván" />
+                    ) : (
+                        <Camera size={19} style={{ color: 'var(--blue)' }} />
+                    )}
+                    <div style={{ flex: 1 }}>
+                        Ảnh thực tế tấm ván
+                        <div className="sub">
+                            {board.photoThumb || board.market?.photoThumb
+                                ? 'Chạm để chụp / thay ảnh thực tế'
+                                : 'Chụp ảnh thật tấm ván để nhận diện nhanh ngoài xưởng'}
+                        </div>
+                    </div>
+                    {(board.photoThumb || board.market?.photoThumb) && (
+                        <span
+                            className="section-action"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                saveMeta({
+                                    photoThumb: '',
+                                    ...(board.market ? { market: { ...board.market, photoThumb: '' } } : null),
+                                });
+                                toast('Đã gỡ ảnh thực tế', 'info');
+                            }}
+                            title="Gỡ ảnh"
+                        >
+                            <Trash2 size={14} />
+                        </span>
+                    )}
                 </button>
                 <button className="sheet-row" onClick={() => saveMeta({ grain: board.grain === 'long' ? 'cross' : 'long' })}>
                     <RotateCw size={19} style={{ color: 'var(--blue)' }} />
@@ -717,6 +772,15 @@ export default function BoardEditor({ doc, onChange, onBack, onPushToSketchUp })
                         saveMeta({ qrId: res.qr_id });
                     }
                 }}
+            />
+            <RackSlotPickerModal
+                open={rackPickerOpen}
+                onClose={() => setRackPickerOpen(false)}
+                value={board.location || 'A1'}
+                thickness={board.thickness || 18}
+                boards={allBoards?.length ? allBoards : [doc]}
+                excludeId={doc.id}
+                onSelect={(location) => saveMeta({ location })}
             />
         </div>
     );

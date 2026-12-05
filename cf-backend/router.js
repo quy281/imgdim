@@ -20,7 +20,7 @@ import {
 } from './storage.js';
 import { ensureD1Schema, inspectCollectionsMeta } from './schema.js';
 import { dumpDatabaseSnapshot, gzipString, runCloudBackup, getBackupStatus } from './backup.js';
-import { handleSketchUpBridge, handleBoardQrEndpoints } from './skpBridge.js';
+import { handleSketchUpBridge, handleBoardQrEndpoints, cleanupBoardAssetsForDoc } from './skpBridge.js';
 
 function jsonRes(body, status = 200, extraHeaders = {}) {
     return new Response(JSON.stringify(body), {
@@ -638,6 +638,7 @@ async function handleSurveyItems(req, env, auth, subPath, url) {
 
         if (req.method === 'DELETE') {
             if (!isAdmin(auth) && rec.owner !== auth.id) return errRes('Forbidden', 403);
+            if (rec.item_id) await cleanupBoardAssetsForDoc(env, rec.item_id);
             if (rec.photo_r2_key) await deleteMediaObject(env, rec.photo_r2_key);
             if (rec.data_r2_key) await deleteMediaObject(env, rec.data_r2_key);
             await env.DB.prepare('DELETE FROM survey_items WHERE id = ?').bind(id).run();

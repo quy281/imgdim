@@ -4,3 +4,4 @@ dist
 *.local
 .claude
 scripts/.pb-backup-*.json
+.audit_tmp

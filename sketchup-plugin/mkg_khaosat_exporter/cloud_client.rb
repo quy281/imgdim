@@ -125,6 +125,8 @@ module MKG
         req_cls = case method.to_s.upcase
                   when 'POST' then Net::HTTP::Post
                   when 'PATCH' then Net::HTTP::Patch
+                  when 'PUT' then Net::HTTP::Put
+                  when 'DELETE' then Net::HTTP::Delete
                   else Net::HTTP::Get
                   end
         req = req_cls.new(uri.request_uri)

@@ -45,6 +45,8 @@ export default function FurnitureLibraryPanel({
     onToggleRotLock,
     furnInsertRot,
     onPickInsertRot,
+    continuousMode,
+    onToggleContinuous,
     showFurnDims,
     onToggleShowFurnDims,
     planTheme,
@@ -301,6 +303,18 @@ export default function FurnitureLibraryPanel({
                                         <span className="flib-switch-knob" />
                                     </span>
                                 </button>
+
+                                {typeof onToggleContinuous === 'function' && (
+                                    <button
+                                        type="button"
+                                        className={`flib-lock-pill ${continuousMode ? 'on' : ''}`}
+                                        onClick={onToggleContinuous}
+                                        title="Đặt liên tiếp: chạm mẫu rồi chạm nhiều điểm trên mặt bằng (rất nhanh cho ổ điện, đèn)"
+                                    >
+                                        <RefreshCw size={12} />
+                                        <span>Liên tiếp</span>
+                                    </button>
+                                )}
 
                                 <div className="flib-tool-icons">
                                     <button

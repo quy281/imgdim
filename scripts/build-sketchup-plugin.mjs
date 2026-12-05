@@ -1,4 +1,5 @@
 // Đóng gói SketchUp Extension trong sketchup-plugin/ thành file chuẩn .rbz (ZIP) tại public/mkg_khaosat_exporter.rbz
+// Mặc định đồng bộ thêm bản kèm đuôi version (_v<version>.rbz) sang G:\My Drive\CNC2\su_plugin và bản tại D:\kdt khi thư mục tồn tại.
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -7,8 +8,11 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const PLUGIN_DIR = path.join(ROOT, 'sketchup-plugin');
+const LOADER_RB = path.join(PLUGIN_DIR, 'mkg_khaosat_exporter.rb');
 const ICONS_DIR = path.join(PLUGIN_DIR, 'mkg_khaosat_exporter', 'icons');
 const OUT_RBZ = path.join(ROOT, 'public', 'mkg_khaosat_exporter.rbz');
+const KDT_SYNC_DIR = 'D:\\kdt';
+const GDRIVE_SU_PLUGIN_DIR = 'G:\\My Drive\\CNC2\\su_plugin';
 
 // Bảng CRC-32 chuẩn IEEE 802.3 cho cả PNG và ZIP
 const CRC_TABLE = new Uint32Array(256);
@@ -244,10 +248,53 @@ function createZip(entries) {
     return Buffer.concat([...localParts, centralBuf, eocd]);
 }
 
+function readPluginMetadata(loaderPath) {
+    const src = fs.readFileSync(loaderPath, 'utf8');
+    const idMatch = src.match(/PLUGIN_ID\s*=\s*['"]([^'"]+)['"]/);
+    const verMatch = src.match(/PLUGIN_VERSION\s*=\s*['"]([^'"]+)['"]/);
+    if (!verMatch) {
+        throw new Error(`Không tìm thấy PLUGIN_VERSION trong ${loaderPath}`);
+    }
+    return {
+        id: idMatch ? idMatch[1] : 'mkg_khaosat_exporter',
+        version: verMatch[1].trim(),
+    };
+}
+
+function writeFileIfChanged(filePath, buf) {
+    if (fs.existsSync(filePath)) {
+        const existing = fs.readFileSync(filePath);
+        if (existing.equals(buf)) return false;
+    }
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, buf);
+    return true;
+}
+
+function syncExternalRbzTargets(rbzBuffer, meta) {
+    if (process.env.MKG_SKIP_EXTERNAL_SYNC === '1') return;
+
+    const targets = [];
+    if (fs.existsSync(KDT_SYNC_DIR)) {
+        targets.push(path.join(KDT_SYNC_DIR, `${meta.id}.rbz`));
+    }
+    if (fs.existsSync(GDRIVE_SU_PLUGIN_DIR)) {
+        targets.push(path.join(GDRIVE_SU_PLUGIN_DIR, `${meta.id}_v${meta.version}.rbz`));
+    }
+
+    for (const target of targets) {
+        const updated = writeFileIfChanged(target, rbzBuffer);
+        const state = updated ? 'Synced' : 'Up-to-date';
+        console.log(`[build:skp] ${state} -> ${target} (${rbzBuffer.length} bytes)`);
+    }
+}
+
+const pluginMeta = readPluginMetadata(LOADER_RB);
+
 fs.mkdirSync(ICONS_DIR, { recursive: true });
 for (const [prefix, variant] of [['mkg', 'pkg'], ['mkg_plan', 'plan'], ['mkg_board', 'board']]) {
     for (const sz of [24, 32]) {
-        fs.writeFileSync(path.join(ICONS_DIR, `${prefix}_${sz}.png`), renderPluginIcon(sz, variant));
+        writeFileIfChanged(path.join(ICONS_DIR, `${prefix}_${sz}.png`), renderPluginIcon(sz, variant));
     }
 }
 
@@ -259,7 +306,7 @@ const zipEntries = files.map((f) => ({
 }));
 
 const rbzBuffer = createZip(zipEntries);
-fs.mkdirSync(path.dirname(OUT_RBZ), { recursive: true });
-fs.writeFileSync(OUT_RBZ, rbzBuffer);
+const outUpdated = writeFileIfChanged(OUT_RBZ, rbzBuffer);
+console.log(`[build:skp] ${outUpdated ? 'Packed' : 'Up-to-date'} v${pluginMeta.version} (${files.length} files) -> ${path.relative(ROOT, OUT_RBZ)} (${rbzBuffer.length} bytes)`);
 
-console.log(`[build:skp] Packed ${files.length} files -> ${path.relative(ROOT, OUT_RBZ)} (${rbzBuffer.length} bytes)`);
+syncExternalRbzTargets(rbzBuffer, pluginMeta);

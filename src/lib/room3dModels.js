@@ -973,7 +973,9 @@ export function buildFurniture3D(item, cat, roomH = 3200, opts = {}) {
             break;
         }
 
-        case 'stairs': {
+        case 'stairs':
+        case 'stairs_l':
+        case 'stairs_u': {
             const steps = Math.max(5, Math.round(h / 175));
             const stepD = d / steps;
             const stepH = h / steps;
@@ -982,6 +984,41 @@ export function buildFurniture3D(item, cat, roomH = 3200, opts = {}) {
                 const sz = hd - stepD * (i + 0.5);
                 addBox(g, w, sy, stepD + 4, MATS.oak, 0, sy / 2, sz);
             }
+            break;
+        }
+
+        case 'spotlight': {
+            addCyl(g, hw, hw, Math.max(20, h), MATS.brass, 0, h / 2, 0, 16);
+            break;
+        }
+
+        case 'chandelier':
+        case 'ceiling_fan': {
+            addCyl(g, 35, 35, Math.max(120, h * 0.5), MATS.brass, 0, h * 0.75, 0, 12);
+            addCyl(g, hw, hw, 35, MATS.oak, 0, h * 0.4, 0, 20);
+            break;
+        }
+
+        case 'water_heater':
+        case 'elec_panel': {
+            addBox(g, w, h, d, sym === 'elec_panel' ? MATS.graphite : MATS.whiteMatte, 0, h / 2, 0);
+            break;
+        }
+
+        case 'water_pipe': {
+            addCyl(g, Math.max(20, hw * 0.8), Math.max(20, hw * 0.8), h, MATS.steel, 0, h / 2, 0, 12);
+            break;
+        }
+
+        case 'beam_struct': {
+            addBox(g, w, h, d, MATS.whiteMatte, 0, h / 2, 0);
+            break;
+        }
+
+        case 'cam_point':
+        case 'pin_note':
+        case 'floor_drain': {
+            addCyl(g, hw * 0.7, hw * 0.7, Math.max(12, h), MATS.brass, 0, Math.max(6, h / 2), 0, 12);
             break;
         }
 

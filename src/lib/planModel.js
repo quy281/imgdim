@@ -1,6 +1,6 @@
 // Immutable mutations on plan data + doc/project factories.
-import { genId, detectRooms, shoelaceArea, polygonPerimeter, pointInPolygon, labelPoint } from './geometry';
-export { newBoardDoc } from './boardModel';
+import { genId, detectRooms, shoelaceArea, polygonPerimeter, pointInPolygon, labelPoint } from './geometry.js';
+export { newBoardDoc } from './boardModel.js';
 
 // ===== Factories =====
 export function newProject(name) {
@@ -133,10 +133,13 @@ export function recomputeRooms(plan) {
         return {
             id: old ? old.id : genId('r'),
             name: old ? old.name : null,
-            // Chiều cao thông thủy là số ĐO TAY — recompute chạy sau mỗi lần sửa tường,
-            // không giữ lại thì sửa một bức tường là mất trắng số đã đo.
+            // Chiều cao thông thủy & hoàn thiện phòng là số ĐO TAY — recompute chạy sau mỗi lần sửa tường,
+            // không giữ lại thì sửa một bức tường là mất trắng cấu hình phòng.
             h: old?.h,
             ...(old?.floorMat ? { floorMat: old.floorMat } : {}),
+            ...(old?.ceilingType ? { ceilingType: old.ceilingType } : {}),
+            ...(old?.baseboard !== undefined ? { baseboard: old.baseboard } : {}),
+            ...(old?.paintNotes ? { paintNotes: old.paintNotes } : {}),
             key,
             nodeIds: f.nodeIds,
             area: Math.abs(shoelaceArea(f.pts)),
@@ -220,4 +223,66 @@ export function updateOpening(plan, wallId, openingId, changes) {
         return { ...w, openings: (w.openings || []).map(op => op.id === openingId ? { ...op, ...changes } : op) };
     });
     return { ...plan, walls };
+}
+
+export function updateRoomProps(plan, roomId, patch = {}) {
+    return {
+        ...plan,
+        rooms: (plan.rooms || []).map(r => (roomId === '__all__' || r.id === roomId) ? { ...r, ...patch } : r),
+    };
+}
+
+export function updateWallProps(plan, wallId, patch = {}) {
+    return {
+        ...plan,
+        walls: (plan.walls || []).map(w => w.id === wallId ? { ...w, ...patch } : w),
+    };
+}
+
+/**
+ * Rải đều đèn trần (âm trần / rọi / ốp trần) vào bên trong một phòng khép kín.
+ * Tôn trọng biên đa giác của phòng (kể cả phòng chữ L không rải ra phần khuyết).
+ */
+export function buildAutoCeilingLights(plan, room, { kind = 'spotlight', cols = 2, rows = 2, spacingMm = 0, w = 120, d = 120, h = 40, z = 2700 } = {}) {
+    if (!room?.nodeIds?.length) return [];
+    const nodeById = new Map((plan?.nodes || []).map(n => [n.id, n]));
+    const pts = room.nodeIds.map(id => nodeById.get(id)).filter(Boolean);
+    if (pts.length < 3) return [];
+
+    const minX = Math.min(...pts.map(p => p.x));
+    const maxX = Math.max(...pts.map(p => p.x));
+    const minY = Math.min(...pts.map(p => p.y));
+    const maxY = Math.max(...pts.map(p => p.y));
+    const spanW = Math.max(200, maxX - minX);
+    const spanH = Math.max(200, maxY - minY);
+
+    const nCols = spacingMm >= 400
+        ? Math.max(1, Math.round(spanW / spacingMm))
+        : Math.max(1, Math.min(12, Math.round(cols || 2)));
+    const nRows = spacingMm >= 400
+        ? Math.max(1, Math.round(spanH / spacingMm))
+        : Math.max(1, Math.min(12, Math.round(rows || 2)));
+
+    const out = [];
+    for (let r = 0; r < nRows; r++) {
+        for (let c = 0; c < nCols; c++) {
+            const x = Math.round(minX + ((c + 0.5) / nCols) * spanW);
+            const y = Math.round(minY + ((r + 0.5) / nRows) * spanH);
+            if (!pointInPolygon({ x, y }, pts)) continue;
+            out.push({
+                id: genId('f'),
+                kind,
+                x,
+                y,
+                w,
+                d,
+                h,
+                z,
+                rot: 0,
+                rotLock: true,
+                autoRoomId: room.id,
+            });
+        }
+    }
+    return out;
 }

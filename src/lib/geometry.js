@@ -1244,3 +1244,564 @@ export function bboxOfPlan(plan, notes, furniture) {
     const maxY = Math.max(...ys) + pad;
     return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }
+
+// ===== Đánh nhãn đỉnh A, B, C... & Khoảng cách gióng xanh dương =====
+
+function alphaLabel(idx) {
+    const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    if (idx < 26) return letters[idx];
+    return `${letters[idx % 26]}${Math.floor(idx / 26)}`;
+}
+
+/**
+ * Gán nhãn đỉnh A, B, C... cho các nút trên mặt bằng:
+ * ưu tiên theo thứ tự chu vi từng phòng (bắt đầu từ đỉnh gần trên-trái nhất), sau đó tới các nhánh tường rời.
+ */
+export function computeNodeLabels(plan) {
+    const labels = new Map();
+    const nodes = plan?.nodes || [];
+    const walls = plan?.walls || [];
+    const nodeById = new Map(nodes.map(n => [n.id, n]));
+    const adj = buildAdjacency(walls);
+    const rooms = plan?.rooms || [];
+
+    const visitedCompNodes = new Set();
+    let globalIdx = 0;
+
+    // Nhãn theo từng thành phần liên thông để mỗi phòng/nhánh tường rời có ký hiệu rõ ràng
+    const assignComp = (seedIds) => {
+        // Khi có tường rời tách biệt với phòng chính, khởi đầu từ A lại để dễ đọc "tường A-B"
+        let localIdx = labels.size === 0 ? 0 : globalIdx;
+        const queue = [];
+        for (const id of seedIds) {
+            if (!visitedCompNodes.has(id) && nodeById.has(id)) {
+                visitedCompNodes.add(id);
+                queue.push(id);
+            }
+        }
+        while (queue.length) {
+            const id = queue.shift();
+            if (!labels.has(id)) {
+                labels.set(id, alphaLabel(localIdx++));
+                globalIdx = Math.max(globalIdx, localIdx);
+            }
+            for (const { other } of adj.get(id) || []) {
+                if (!visitedCompNodes.has(other)) {
+                    visitedCompNodes.add(other);
+                    queue.push(other);
+                }
+            }
+        }
+    };
+
+    for (const r of rooms) {
+        const ids = (r.nodeIds || []).filter(id => nodeById.has(id));
+        if (!ids.length) continue;
+        // Sắp điểm bắt đầu từ góc gần top-left nhất
+        let bestStart = 0;
+        let bestScore = Infinity;
+        ids.forEach((id, i) => {
+            const p = nodeById.get(id);
+            const score = p.x + p.y;
+            if (score < bestScore) { bestScore = score; bestStart = i; }
+        });
+        let rotated = [...ids.slice(bestStart), ...ids.slice(0, bestStart)];
+        const ringPts = rotated.map(id => nodeById.get(id));
+        // Trên hệ toạ độ màn hình (Y hướng xuống), shoelaceArea > 0 ứng với chiều kim đồng hồ: A -> B -> C -> D
+        if (ringPts.length >= 3 && shoelaceArea(ringPts) < 0) {
+            rotated = [rotated[0], ...rotated.slice(1).reverse()];
+        }
+        assignComp(rotated);
+    }
+
+    // Các thành phần rời chưa khép phòng: đặt A, B, C... bắt đầu từ A cho nhánh rời mới
+    const looseNodes = nodes.filter(n => !visitedCompNodes.has(n.id));
+    looseNodes.sort((p, q) => (p.x + p.y) - (q.x + q.y));
+    for (const ln of looseNodes) {
+        if (visitedCompNodes.has(ln.id)) continue;
+        // Nhóm nhánh rời riêng lẻ nếu ngắn (kiểu 1-2 đoạn rời như trong ảnh mẫu) bắt đầu lại từ A cho trực quan
+        const comp = bfsReachable(walls, ln.id, null);
+        const startFromZero = comp.size <= 3;
+        const savedGlobal = globalIdx;
+        if (startFromZero) globalIdx = 0;
+        const ordered = [...comp].sort((ia, ib) => {
+            const degA = (adj.get(ia) || []).length;
+            const degB = (adj.get(ib) || []).length;
+            if (degA !== degB) return degA - degB;
+            const pa = nodeById.get(ia), pb = nodeById.get(ib);
+            return (pa.x + pa.y) - (pb.x + pb.y);
+        });
+        let idx = startFromZero ? 0 : globalIdx;
+        for (const id of ordered) {
+            if (!visitedCompNodes.has(id)) {
+                visitedCompNodes.add(id);
+                labels.set(id, alphaLabel(idx++));
+            }
+        }
+        globalIdx = Math.max(savedGlobal, startFromZero ? savedGlobal : idx);
+    }
+
+    return labels;
+}
+
+/**
+ * Vector hướng ra ngoài tại 1 đỉnh (dùng đặt chữ cái A, B, C khỏi đè lên tường).
+ */
+export function computeNodeCornerOffset(plan, nodeId) {
+    const nodeById = new Map((plan?.nodes || []).map(n => [n.id, n]));
+    const pt = nodeById.get(nodeId);
+    if (!pt) return { x: -1, y: -1 };
+    let vx = 0, vy = 0;
+    for (const w of plan?.walls || []) {
+        if (w.a !== nodeId && w.b !== nodeId) continue;
+        const other = nodeById.get(w.a === nodeId ? w.b : w.a);
+        if (!other) continue;
+        const l = dist(pt, other);
+        if (l > 1) {
+            vx += (pt.x - other.x) / l;
+            vy += (pt.y - other.y) / l;
+        }
+    }
+    const vl = Math.hypot(vx, vy);
+    if (vl > 0.05) return { x: vx / vl, y: vy / vl };
+    return { x: -0.707, y: -0.707 };
+}
+
+/**
+ * Tính các đường gióng khoảng cách xanh dương (dx / dy) từ một điểm neo tới
+ * các đoạn tường hoặc đầu mút khác (dùng cho tường rời & preview khi vẽ).
+ */
+export function computeProximityGuides(plan, pt, options = {}) {
+    if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return [];
+    const {
+        excludeNodeIds = new Set(),
+        excludeWallIds = new Set(),
+        maxGapMm = 2600,
+        minGapMm = 4,
+    } = options;
+
+    const nodes = plan?.nodes || [];
+    const walls = plan?.walls || [];
+    const nodeById = new Map(nodes.map(n => [n.id, n]));
+
+    let bestV = null; // ↕ dy (từ pt tới 1 cạnh ngang/nút theo phương Y)
+    let bestH = null; // ↔ dx (từ pt tới 1 cạnh dọc/nút theo phương X)
+
+    const considerV = (yTarget, xDraw, labelSuffix = '') => {
+        const d = Math.abs(pt.y - yTarget);
+        if (d < minGapMm || d > maxGapMm) return;
+        if (!bestV || d < bestV.val) {
+            bestV = { axis: 'y', x1: xDraw, y1: pt.y, x2: xDraw, y2: yTarget, val: Math.round(d), key: `v${labelSuffix}` };
+        }
+    };
+
+    const considerH = (xTarget, yDraw, labelSuffix = '') => {
+        const d = Math.abs(pt.x - xTarget);
+        if (d < minGapMm || d > maxGapMm) return;
+        if (!bestH || d < bestH.val) {
+            bestH = { axis: 'x', x1: pt.x, y1: yDraw, x2: xTarget, y2: yDraw, val: Math.round(d), key: `h${labelSuffix}` };
+        }
+    };
+
+    for (const w of walls) {
+        if (excludeWallIds.has(w.id)) continue;
+        if (excludeNodeIds.has(w.a) || excludeNodeIds.has(w.b)) continue;
+        const a = nodeById.get(w.a), b = nodeById.get(w.b);
+        if (!a || !b) continue;
+        const dx = Math.abs(b.x - a.x);
+        const dy = Math.abs(b.y - a.y);
+        if (dy < 8) {
+            // Tường ngang
+            const minX = Math.min(a.x, b.x) - 180;
+            const maxX = Math.max(a.x, b.x) + 180;
+            if (pt.x >= minX && pt.x <= maxX) {
+                considerV((a.y + b.y) / 2, pt.x, w.id);
+            }
+        }
+        if (dx < 8) {
+            // Tường dọc
+            const minY = Math.min(a.y, b.y) - 180;
+            const maxY = Math.max(a.y, b.y) + 180;
+            if (pt.y >= minY && pt.y <= maxY) {
+                considerH((a.x + b.x) / 2, pt.y, w.id);
+            }
+        }
+    }
+
+    for (const n of nodes) {
+        if (excludeNodeIds.has(n.id)) continue;
+        const dx = Math.abs(pt.x - n.x);
+        const dy = Math.abs(pt.y - n.y);
+        if (dx <= 160 && dy >= minGapMm && dy <= maxGapMm) {
+            considerV(n.y, pt.x, n.id);
+        }
+        if (dy <= 160 && dx >= minGapMm && dx <= maxGapMm) {
+            considerH(n.x, pt.y, n.id);
+        }
+    }
+
+    const out = [];
+    if (bestV) out.push(bestV);
+    if (bestH) out.push(bestH);
+    return out;
+}
+
+// ===== Phòng tường xiên: đọc & sửa góc từng đỉnh phòng =====
+
+export function computeRoomCornerAngles(plan, roomId) {
+    const room = (plan?.rooms || []).find(r => r.id === roomId);
+    if (!room || !room.nodeIds || room.nodeIds.length < 3) return [];
+    const nodeById = new Map((plan.nodes || []).map(n => [n.id, n]));
+    const pts = room.nodeIds.map(id => nodeById.get(id)).filter(Boolean);
+    if (pts.length < 3) return [];
+    // shoelaceArea > 0 nghĩa là theo chiều kim đồng hồ (trục y hướng xuống => CW cho góc trong dương)
+    const sign = shoelaceArea(pts) >= 0 ? 1 : -1;
+    const n = pts.length;
+    const labels = computeNodeLabels(plan);
+    return pts.map((curr, i) => {
+        const prev = pts[(i - 1 + n) % n];
+        const next = pts[(i + 1) % n];
+        // Vector từ curr tới prev (v1) và curr tới next (v2)
+        const ax = prev.x - curr.x, ay = prev.y - curr.y;
+        const bx = next.x - curr.x, by = next.y - curr.y;
+        const dot = ax * bx + ay * by;
+        const cross = ax * by - ay * bx;
+        // Góc trong phòng trên trục Y hướng xuống: -sign * cross cho góc quét vào lòng phòng
+        let ang = Math.atan2(-sign * cross, dot) * (180 / Math.PI);
+        if (ang <= 0) ang += 360;
+        return {
+            index: i,
+            nodeId: room.nodeIds[i],
+            label: labels.get(room.nodeIds[i]) || `G${i + 1}`,
+            angle: Math.round(ang * 10) / 10,
+            edgeInLen: Math.round(dist(prev, curr)),
+            edgeOutLen: Math.round(dist(curr, next)),
+        };
+    });
+}
+
+/**
+ * Đặt lại góc tại đỉnh cornerIdx của phòng (giữ nguyên hướng cạnh prev->curr và giữ chiều dài cạnh curr->next).
+ * Đồng thời cập nhật node `next` (tức kéo tường tiếp theo xoay theo góc mới).
+ */
+export function applyRoomCornerAngle(plan, roomId, cornerIdx, newAngleDeg) {
+    const clamped = Math.max(15, Math.min(345, Number(newAngleDeg) || 90));
+    const angles = computeRoomCornerAngles(plan, roomId);
+    if (!angles.length || cornerIdx < 0 || cornerIdx >= angles.length) return plan;
+    const room = plan.rooms.find(r => r.id === roomId);
+    const n = room.nodeIds.length;
+    const currId = room.nodeIds[cornerIdx];
+    const prevId = room.nodeIds[(cornerIdx - 1 + n) % n];
+    const nextId = room.nodeIds[(cornerIdx + 1) % n];
+    const nodeById = new Map(plan.nodes.map(nd => [nd.id, nd]));
+    const curr = nodeById.get(currId);
+    const prev = nodeById.get(prevId);
+    const next = nodeById.get(nextId);
+    if (!curr || !prev || !next) return plan;
+
+    const pts = room.nodeIds.map(id => nodeById.get(id));
+    const sign = shoelaceArea(pts) >= 0 ? 1 : -1;
+    const vInAngle = Math.atan2(prev.y - curr.y, prev.x - curr.x);
+    const targetRad = vInAngle - sign * (clamped * Math.PI / 180);
+    const edgeOutLen = dist(curr, next);
+    const nextPt = {
+        x: Math.round((curr.x + Math.cos(targetRad) * edgeOutLen) * 10) / 10,
+        y: Math.round((curr.y + Math.sin(targetRad) * edgeOutLen) * 10) / 10,
+    };
+    return {
+        ...plan,
+        nodes: plan.nodes.map(nd => nd.id === nextId ? { ...nd, x: nextPt.x, y: nextPt.y } : nd),
+    };
+}
+
+/**
+ * Đưa tất cả góc của phòng về vuông góc (bội 90° gần nhất) giữ độ dài từng tường liên tiếp.
+ */
+export function squareRoomAngles(plan, roomId) {
+    const room = (plan?.rooms || []).find(r => r.id === roomId);
+    if (!room || !room.nodeIds || room.nodeIds.length < 3) return plan;
+    const nodeById = new Map(plan.nodes.map(n => [n.id, n]));
+    const pts = room.nodeIds.map(id => nodeById.get(id)).filter(Boolean);
+    if (pts.length < 3) return plan;
+
+    const placed = [{ id: room.nodeIds[0], x: pts[0].x, y: pts[0].y }];
+    let prevSnapDeg = null;
+    for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i], b = pts[i + 1];
+        const l = dist(a, b);
+        const rawDeg = Math.atan2(b.y - a.y, b.x - a.x) * (180 / Math.PI);
+        const snapDeg = Math.round(rawDeg / 90) * 90;
+        const rad = snapDeg * (Math.PI / 180);
+        const curAnchor = placed[i];
+        placed.push({
+            id: room.nodeIds[i + 1],
+            x: Math.round(curAnchor.x + Math.cos(rad) * l),
+            y: Math.round(curAnchor.y + Math.sin(rad) * l),
+        });
+        prevSnapDeg = snapDeg;
+    }
+
+    // Khép vuông góc cạnh cuối về đỉnh đầu: giao của tia gần cuối (placed[n-2]->placed[n-1]) và tia vuông góc qua placed[0]
+    if (pts.length >= 4 && prevSnapDeg !== null) {
+        const lastIdx = placed.length - 1;
+        const penult = placed[lastIdx - 1];
+        const first = placed[0];
+        const penultIsHoriz = Math.abs(Math.sin((prevSnapDeg * Math.PI) / 180)) < 0.5;
+        const closeDx = Math.abs(first.x - penult.x);
+        const closeDy = Math.abs(first.y - penult.y);
+        if (closeDx > 50 && closeDy > 50) {
+            placed[lastIdx] = penultIsHoriz
+                ? { ...placed[lastIdx], y: penult.y, x: first.x }
+                : { ...placed[lastIdx], x: penult.x, y: first.y };
+        }
+    }
+
+    const posMap = new Map(placed.map(p => [p.id, p]));
+    return {
+        ...plan,
+        nodes: plan.nodes.map(n => posMap.has(n.id) ? { ...n, x: posMap.get(n.id).x, y: posMap.get(n.id).y } : n),
+    };
+}
+
+// ===== Tổng kết khảo sát & Kiểm tra sai số khép =====
+
+export function computePlanSummary(doc) {
+    const plan = doc?.plan || { nodes: [], walls: [], rooms: [] };
+    const walls = plan.walls || [];
+    const nodes = plan.nodes || [];
+    const nodeById = new Map(nodes.map(n => [n.id, n]));
+    const adj = buildAdjacency(walls);
+    const labels = computeNodeLabels(plan);
+
+    const wallItems = walls.filter(w => !w.column).map(w => {
+        const a = nodeById.get(w.a), b = nodeById.get(w.b);
+        const len = a && b ? Math.round(dist(a, b)) : 0;
+        const name = `${labels.get(w.a) || '?'}–${labels.get(w.b) || '?'}`;
+        return {
+            id: w.id,
+            name,
+            len,
+            measured: !!w.edited,
+            openingsCount: (w.openings || []).length,
+        };
+    });
+
+    const unmeasuredWalls = wallItems.filter(w => !w.measured);
+    const rooms = (plan.rooms || []).map(r => {
+        const corners = computeRoomCornerAngles(plan, r.id);
+        const nonOrthoCorners = corners.filter(c => Math.abs((c.angle % 90)) > 1.5 && Math.abs(90 - (c.angle % 90)) > 1.5);
+        return {
+            id: r.id,
+            name: r.name,
+            areaM2: (r.area || 0) / 1e6,
+            perimM: (r.perimeter || 0) / 1000,
+            ceilingH: ceilingHeight(r, doc?.settings),
+            nonOrthoCount: nonOrthoCorners.length,
+            corners,
+        };
+    });
+
+    // Tìm các đầu tường hở (degree = 1) và kiểm tra khoảng cách khép gần nhất trong cùng thành phần
+    const openEndpoints = [];
+    for (const n of nodes) {
+        const edges = adj.get(n.id) || [];
+        if (edges.length !== 1) continue;
+        // Tìm các đỉnh hở khác cùng thành phần liên thông để báo sai số khép
+        const comp = bfsReachable(walls, n.id, null);
+        let bestOther = null;
+        let bestD = Infinity;
+        for (const oid of comp) {
+            if (oid === n.id) continue;
+            if ((adj.get(oid) || []).length !== 1) continue;
+            const on = nodeById.get(oid);
+            if (!on) continue;
+            const d = dist(n, on);
+            if (d < bestD) { bestD = d; bestOther = on; }
+        }
+        openEndpoints.push({
+            nodeId: n.id,
+            label: labels.get(n.id) || '?',
+            x: Math.round(n.x),
+            y: Math.round(n.y),
+            closureGap: bestOther ? {
+                toLabel: labels.get(bestOther.id) || '?',
+                dx: Math.round(Math.abs(n.x - bestOther.x)),
+                dy: Math.round(Math.abs(n.y - bestOther.y)),
+                dist: Math.round(bestD),
+            } : null,
+        });
+    }
+
+    const totalAreaM2 = rooms.reduce((s, r) => s + r.areaM2, 0);
+    const doorCount = walls.reduce((s, w) => s + (w.openings || []).filter(o => o.type === 'door').length, 0);
+    const windowCount = walls.reduce((s, w) => s + (w.openings || []).filter(o => o.type === 'window').length, 0);
+
+    return {
+        totalWalls: wallItems.length,
+        measuredCount: wallItems.length - unmeasuredWalls.length,
+        unmeasuredCount: unmeasuredWalls.length,
+        walls: wallItems,
+        unmeasuredWalls,
+        rooms,
+        totalAreaM2,
+        openEndpoints,
+        doorCount,
+        windowCount,
+        furnitureCount: (doc?.furniture || []).length,
+        notesCount: (doc?.notes || []).length,
+    };
+}
+
+// ===== Cụm tường / phòng rời cho tính năng Sắp xếp phòng =====
+
+export function listPlanComponents(plan, furniture = []) {
+    const nodes = plan?.nodes || [];
+    const walls = plan?.walls || [];
+    const rooms = plan?.rooms || [];
+    const nodeById = new Map(nodes.map(n => [n.id, n]));
+    const seen = new Set();
+    const comps = [];
+
+    for (const n of nodes) {
+        if (seen.has(n.id)) continue;
+        const ids = bfsReachable(walls, n.id, null);
+        for (const id of ids) seen.add(id);
+        const pts = [...ids].map(id => nodeById.get(id)).filter(Boolean);
+        if (!pts.length) continue;
+        const minX = Math.min(...pts.map(p => p.x));
+        const maxX = Math.max(...pts.map(p => p.x));
+        const minY = Math.min(...pts.map(p => p.y));
+        const maxY = Math.max(...pts.map(p => p.y));
+        const compRooms = rooms.filter(r => (r.nodeIds || []).some(id => ids.has(id)));
+        const compFurnIds = new Set(
+            furniture.filter(f => {
+                if (f.x >= minX - 200 && f.x <= maxX + 200 && f.y >= minY - 200 && f.y <= maxY + 200) {
+                    if (!compRooms.length) return true;
+                    return compRooms.some(r => {
+                        const rPts = (r.nodeIds || []).map(id => nodeById.get(id)).filter(Boolean);
+                        return rPts.length >= 3 && pointInPolygon({ x: f.x, y: f.y }, rPts);
+                    });
+                }
+                return false;
+            }).map(f => f.id)
+        );
+        const label = compRooms.length
+            ? compRooms.map(r => r.name).join(' + ')
+            : `Nhánh tường (${ids.size} đỉnh)`;
+        comps.push({
+            id: n.id,
+            label,
+            nodeIds: ids,
+            rooms: compRooms,
+            furnitureIds: compFurnIds,
+            cx: (minX + maxX) / 2,
+            cy: (minY + maxY) / 2,
+            minX, maxX, minY, maxY,
+            width: maxX - minX,
+            height: maxY - minY,
+        });
+    }
+    return comps;
+}
+
+export function transformPlanComponent(plan, furniture = [], nodeIdsSet, op = {}) {
+    const { dx = 0, dy = 0, rotateDeg = 0, flipH = false, flipV = false } = op;
+    const nodeById = new Map((plan?.nodes || []).map(n => [n.id, n]));
+    const pts = [...nodeIdsSet].map(id => nodeById.get(id)).filter(Boolean);
+    if (!pts.length) return { plan, furniture };
+
+    const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+    const cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+    const rad = (rotateDeg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+
+    const tx = (p) => {
+        let lx = p.x - cx;
+        let ly = p.y - cy;
+        if (flipH) lx = -lx;
+        if (flipV) ly = -ly;
+        const rx = lx * cos - ly * sin;
+        const ry = lx * sin + ly * cos;
+        return {
+            x: Math.round((cx + rx + dx) * 10) / 10,
+            y: Math.round((cy + ry + dy) * 10) / 10,
+        };
+    };
+
+    const nextNodes = plan.nodes.map(n => nodeIdsSet.has(n.id) ? { ...n, ...tx(n) } : n);
+    let nextWalls = plan.walls;
+    if (flipH !== flipV) {
+        // Khi lật 1 chiều, đảo mở cửa để không lật ngược logic góc
+        nextWalls = plan.walls.map(w => (nodeIdsSet.has(w.a) || nodeIdsSet.has(w.b))
+            ? { ...w, openings: (w.openings || []).map(o => ({ ...o, flipped: !o.flipped })) }
+            : w);
+    }
+
+    const compRooms = (plan.rooms || []).filter(r => (r.nodeIds || []).some(id => nodeIdsSet.has(id)));
+    const insideComp = (f) => {
+        if (op.furnitureIds && op.furnitureIds.has(f.id)) return true;
+        return compRooms.some(r => {
+            const rPts = (r.nodeIds || []).map(id => nodeById.get(id)).filter(Boolean);
+            return rPts.length >= 3 && pointInPolygon({ x: f.x, y: f.y }, rPts);
+        });
+    };
+
+    const nextFurniture = furniture.map(f => {
+        if (!insideComp(f)) return f;
+        const np = tx(f);
+        let nextRot = (f.rot || 0) + rotateDeg;
+        if (flipH) nextRot = 180 - nextRot;
+        if (flipV) nextRot = -nextRot;
+        nextRot = ((nextRot % 360) + 360) % 360;
+        return { ...f, x: np.x, y: np.y, rot: Math.round(nextRot) };
+    });
+
+    return { plan: { ...plan, nodes: nextNodes, walls: nextWalls }, furniture: nextFurniture };
+}
+
+/**
+ * Tự động hít ghép vách chung giữa cụm `activeNodeIds` và các cụm tường khác trong ngưỡng `tol` mm.
+ */
+export function snapComponentSharedWall(plan, activeNodeIds, tol = 280) {
+    const nodeById = new Map((plan?.nodes || []).map(n => [n.id, n]));
+    const activeWalls = (plan?.walls || []).filter(w => activeNodeIds.has(w.a) && activeNodeIds.has(w.b));
+    const otherWalls = (plan?.walls || []).filter(w => !activeNodeIds.has(w.a) && !activeNodeIds.has(w.b));
+    if (!activeWalls.length || !otherWalls.length) return { dx: 0, dy: 0, snapped: false };
+
+    let best = null;
+    for (const aw of activeWalls) {
+        const a1 = nodeById.get(aw.a), a2 = nodeById.get(aw.b);
+        if (!a1 || !a2) continue;
+        const aH = Math.abs(a1.y - a2.y) < 5;
+        const aV = Math.abs(a1.x - a2.x) < 5;
+        if (!aH && !aV) continue;
+
+        for (const ow of otherWalls) {
+            const o1 = nodeById.get(ow.a), o2 = nodeById.get(ow.b);
+            if (!o1 || !o2) continue;
+            const oH = Math.abs(o1.y - o2.y) < 5;
+            const oV = Math.abs(o1.x - o2.x) < 5;
+
+            if (aH && oH) {
+                const overlap = Math.min(Math.max(a1.x, a2.x), Math.max(o1.x, o2.x)) - Math.max(Math.min(a1.x, a2.x), Math.min(o1.x, o2.x));
+                if (overlap < 200) continue;
+                const dy = ((o1.y + o2.y) / 2) - ((a1.y + a2.y) / 2);
+                // Hít chung tim tường hoặc khít cạnh trong
+                const gap = Math.abs(dy);
+                if (gap <= tol && (!best || gap < best.gap)) {
+                    best = { dx: 0, dy, gap, snapped: true };
+                }
+            } else if (aV && oV) {
+                const overlap = Math.min(Math.max(a1.y, a2.y), Math.max(o1.y, o2.y)) - Math.max(Math.min(a1.y, a2.y), Math.min(o1.y, o2.y));
+                if (overlap < 200) continue;
+                const dx = ((o1.x + o2.x) / 2) - ((a1.x + a2.x) / 2);
+                const gap = Math.abs(dx);
+                if (gap <= tol && (!best || gap < best.gap)) {
+                    best = { dx, dy: 0, gap, snapped: true };
+                }
+            }
+        }
+    }
+    return best || { dx: 0, dy: 0, snapped: false };
+}

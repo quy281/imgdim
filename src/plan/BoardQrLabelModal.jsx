@@ -169,6 +169,11 @@ export default function BoardQrLabelModal({ open, onClose, doc, presetMeta = nul
                                     {meta.material || 'MDF'} {Number(meta.thickness || 18)}mm
                                     {meta.color ? ` · ${meta.color}` : ''}
                                 </div>
+                                {meta.description && (
+                                    <div style={{ fontSize: 10, fontWeight: 700, color: '#92400e', background: '#fef3c7', padding: '1px 4px', borderRadius: 3, marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                        {meta.description}
+                                    </div>
+                                )}
                                 <div className="qr-sticker-bottom">
                                     <div className="qr-sticker-dims">
                                         <b>{geo.widthMm}×{geo.heightMm} mm</b>

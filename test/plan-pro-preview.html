@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MKG Plan Editor — Professional Hatched Style QA</title>
+    <link rel="stylesheet" href="/src/theme.css" />
+</head>
+<body>
+    <div id="root"></div>
+    <script type="module">
+        import React, { useState } from 'react';
+        import { createRoot } from 'react-dom/client';
+        import PlanEditor from '/src/screens/PlanEditor.jsx';
+        import { recomputeRooms } from '/src/lib/planModel.js';
+        import { ToastHost } from '/src/ui/Toast.jsx';
+
+        const initialPlan = recomputeRooms({
+            nodes: [
+                { id: 'n1', x: 0, y: 0 },
+                { id: 'n2', x: 4200, y: 0 },
+                { id: 'n3', x: 4200, y: 3100 },
+                { id: 'n4', x: 2600, y: 3100 },
+                { id: 'n5', x: 2600, y: 2100 },
+                { id: 'n6', x: 1400, y: 2100 },
+                { id: 'n7', x: 1400, y: 3100 },
+                { id: 'n8', x: 0, y: 3100 },
+                // Nhánh tường rời phía dưới để kiểm tra gióng khoảng cách xanh dương (↔ / ↕) + A/B
+                { id: 'd1', x: 1100, y: 3420 },
+                { id: 'd2', x: 2540, y: 3420 },
+                { id: 'd3', x: 1120, y: 4580 },
+            ],
+            walls: [
+                { id: 'w1', a: 'n1', b: 'n2', thickness: 110, edited: true, openings: [{ id: 'op1', type: 'door', t: 0.35, width: 900, flipped: false }] },
+                { id: 'w2', a: 'n2', b: 'n3', thickness: 110, edited: true, openings: [] },
+                { id: 'w3', a: 'n3', b: 'n4', thickness: 110, edited: false, openings: [] },
+                { id: 'w4', a: 'n4', b: 'n5', thickness: 110, edited: false, openings: [] },
+                { id: 'w5', a: 'n5', b: 'n6', thickness: 110, edited: false, openings: [] },
+                { id: 'w6', a: 'n6', b: 'n7', thickness: 110, edited: false, openings: [] },
+                { id: 'w7', a: 'n7', b: 'n8', thickness: 110, edited: true, openings: [] },
+                { id: 'w8', a: 'n8', b: 'n1', thickness: 110, edited: false, openings: [{ id: 'op2', type: 'window', t: 0.5, width: 1200 }] },
+                { id: 'wd1', a: 'd1', b: 'd2', thickness: 110, edited: false, openings: [] },
+                { id: 'wd2', a: 'd1', b: 'd3', thickness: 110, edited: false, openings: [] },
+            ],
+            rooms: [],
+            calibrated: true,
+        });
+
+        const initialDoc = {
+            id: 'qa_doc_1',
+            projectId: 'qa_proj_1',
+            type: 'plan',
+            name: 'Mặt bằng QA Style Mới',
+            plan: initialPlan,
+            notes: [],
+            furniture: [
+                { id: 'f1', kind: 'sofa3', x: 900, y: 580, w: 2100, d: 900, h: 800, z: 0, rot: 0 },
+                { id: 'f2', kind: 'stairs', x: 3500, y: 1550, w: 1000, d: 2600, h: 2800, z: 0, rot: 0 },
+                { id: 'f3', kind: 'spotlight', x: 800, y: 1400, w: 120, d: 120, h: 60, z: 2700, rot: 0 },
+            ],
+            settings: {
+                thickness: 110,
+                ortho: true,
+                gridSnap: true,
+                gridMinor: 100,
+                gridMajor: 1000,
+                doorWidth: 900,
+                windowWidth: 1200,
+                ceilingH: 2800,
+                planTheme: 'cad',
+            },
+            view: null,
+        };
+
+        function QaApp() {
+            const [doc, setDoc] = useState(initialDoc);
+            return React.createElement(
+                'div',
+                { className: 'app' },
+                React.createElement(PlanEditor, {
+                    doc,
+                    projectName: 'QA Dự án',
+                    onChange: setDoc,
+                    onBack: () => {},
+                }),
+                React.createElement(ToastHost)
+            );
+        }
+
+        createRoot(document.getElementById('root')).render(React.createElement(QaApp));
+    </script>
+</body>
+</html>

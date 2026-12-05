@@ -4,8 +4,8 @@
  * Ho tro restore ngay tren tai khoan cu HOAC chuyen sang 1 tai khoan Cloudflare moi hoan toan!
  *
  * Cach dung:
- *   node scripts/restore-cf-account.mjs --backup-dir D:\khaosat-cf-backups\cf-backup-...              # Dry-run an toan
- *   node scripts/restore-cf-account.mjs --backup-dir D:\khaosat-cf-backups\cf-backup-... --execute    # Nap len Cloudflare
+ *   node scripts/restore-cf-account.mjs --backup-dir D:\03_Web_Apps_ERP_CRM\Active_2026_11\khaosat-cf-backups\cf-backup-...              # Dry-run an toan
+ *   node scripts/restore-cf-account.mjs --backup-dir D:\03_Web_Apps_ERP_CRM\Active_2026_11\khaosat-cf-backups\cf-backup-... --execute    # Nap len Cloudflare
  *   Tuy chon loc: --only-d1 furnitech-db,mkg-khaosat-db   --only-kv AR_KV   --skip-r2   --skip-kv   --skip-d1
  */
 

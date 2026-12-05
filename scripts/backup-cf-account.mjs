@@ -4,7 +4,7 @@
  *
  * Cach dung:
  *   node scripts/backup-cf-account.mjs
- *   node scripts/backup-cf-account.mjs --out D:\khaosat-cf-backups --keep 14
+ *   node scripts/backup-cf-account.mjs --out D:\03_Web_Apps_ERP_CRM\Active_2026_11\khaosat-cf-backups --keep 14
  *   node scripts/backup-cf-account.mjs --skip-r2
  *   node scripts/backup-cf-account.mjs --install-schedule   (tao tac vu Windows chay tu dong 03:00 sang hang ngay)
  */
@@ -25,7 +25,7 @@ const argVal = (f, def = '') => {
     return i >= 0 && i + 1 < args.length ? args[i + 1] : def;
 };
 
-const BASE_OUT = path.resolve(argVal('--out', 'D:\\khaosat-cf-backups'));
+const BASE_OUT = path.resolve(argVal('--out', 'D:\\03_Web_Apps_ERP_CRM\\Active_2026_11\\khaosat-cf-backups'));
 const KEEP_RUNS = Math.max(1, Number(argVal('--keep', '10')) || 10);
 const SKIP_R2 = hasFlag('--skip-r2');
 const SKIP_KV = hasFlag('--skip-kv');

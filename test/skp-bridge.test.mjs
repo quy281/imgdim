@@ -19,6 +19,15 @@ import {
     renderQrSvgString,
     buildThermalLabelPrintHtml,
 } from '../src/lib/boardQr.js';
+import { parseBoardQrScanTarget } from '../src/lib/boardQrScan.js';
+import {
+    parseRackSlot,
+    analyzeRackOccupancy,
+    evaluateSlotForThickness,
+    suggestNextRackSlot,
+    allocateSlotsSequentially,
+    summarizeRackStats,
+} from '../src/lib/warehouseRack.js';
 
 const store = new Map();
 globalThis.__MKG_PB_URL__ = 'https://cf.local';
@@ -292,6 +301,7 @@ const pushBoard1 = await (await fetch('https://cf.local/api/sketchup/boards', {
             location: 'B2',
             grain: 'long',
             outline: lShapeOutline,
+            description: 'VÁN DƯ NHẬP KHO từ Tấm #15 (Còn 63.8% · Dạng chữ L/khuyết)',
             skpBase64: Buffer.from(skpBinary1).toString('base64'),
             skpFileName: 'MDF18-ANCUONG-L-B2.skp',
         }],
@@ -300,7 +310,8 @@ const pushBoard1 = await (await fetch('https://cf.local/api/sketchup/boards', {
 const bItem = pushBoard1.items?.[0];
 check('Push tam van tu SketchUp kem .SKP vao Kho van thanh cong + sinh QR vinh vien',
     pushBoard1.ok === true && !!bItem?.qr_id && !!bItem?.doc_id && bItem.has_skp === true
-    && bItem.qr_svg.includes('<svg') && bItem.width_mm === 1220 && bItem.height_mm === 2440);
+    && bItem.qr_svg.includes('<svg') && bItem.width_mm === 1220 && bItem.height_mm === 2440
+    && String(bItem.description || '').includes('Tấm #15'));
 check('File .SKP duoc luu thang len R2 (skp/boards/<qr_id>.skp) & vao r2_ledger',
     env.MEDIA._map.has(`skp/boards/${bItem.qr_id}.skp`));
 
@@ -308,7 +319,29 @@ check('File .SKP duoc luu thang len R2 (skp/boards/<qr_id>.skp) & vao r2_ledger'
 const pubProfileRes = await fetch(`https://cf.local/api/board-qr/public/${bItem.qr_id}`);
 const pubProfile = await pubProfileRes.json();
 check('Quet QR khong can dang nhap xem duoc thong tin & outline khuyet chinh xac',
-    pubProfileRes.status === 200 && pubProfile.code === 'MDF18-ANCUONG-L-B2' && pubProfile.outline.length === 6 && !pubProfile.owner);
+    pubProfileRes.status === 200 && pubProfile.code === 'MDF18-ANCUONG-L-B2' && pubProfile.outline.length === 6
+    && String(pubProfile.description || '').includes('63.8%') && !pubProfile.owner);
+
+// 5b. App Do quet QR URL -> parse qr_id -> tu dong day vao hang cho SketchUp bang qr_id
+const parsedScanUrl = parseBoardQrScanTarget(`https://do.mkg.vn/?qr=${bItem.qr_id}`);
+const parsedLocal = parseBoardQrScanTarget('VAN-DU|MDF18-1220X1695-A1|KHO-A1');
+check('parseBoardQrScanTarget giai ma URL QR Kho van va nhan biet tem chua day Cloud',
+    parsedScanUrl.valid === true && parsedScanUrl.qrId === bItem.qr_id
+    && parsedLocal.valid === false && parsedLocal.isUnpushedRemnant === true);
+
+const qByQrRes = await (await fetch('https://cf.local/api/sketchup/queue', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: kts2Tok },
+    body: JSON.stringify({ target_type: 'board', item_id: parsedScanUrl.qrId, title: '' }),
+})).json();
+const brWithBoardQ = await (await fetch('https://cf.local/api/sketchup/bridge', {
+    headers: { Authorization: kts2Tok },
+})).json();
+check('Quet QR trong App Do day thang tam van du vao hang cho SketchUp (kem thong tin van & ack)',
+    qByQrRes.ok === true && qByQrRes.item_id === bItem.doc_id
+    && qByQrRes.board?.qr_id === bItem.qr_id
+    && brWithBoardQ.queue.some(q => q.id === qByQrRes.id && q.target_type === 'board' && q.item_id === bItem.doc_id));
+await fetch(`https://cf.local/api/sketchup/queue/${qByQrRes.id}/ack`, { method: 'POST', headers: { Authorization: kts2Tok } });
 
 const pubSkpRes = await fetch(`https://cf.local/api/board-qr/public/${bItem.qr_id}/file?fmt=skp`);
 const pubSkpBytes = new Uint8Array(await pubSkpRes.arrayBuffer());
@@ -373,6 +406,77 @@ const outlineStat = boardOutlineSvgData(lShapeOutline);
 check('Tem nhiet 80x50 & 50x30 sinh du @page mm, ma QR SVG, vi tri kho va hinh bien khuyet',
     html80x50.includes('size: 80mm 50mm') && html50x30.includes('size: 50mm 30mm')
     && html80x50.includes('KHO B2') && html80x50.includes('<polygon points=') && outlineStat.widthMm === 1220);
+
+// 9. Smart Warehouse Rack Engine (Kho A/B/C 12 o: 2 tam 9mm -> 4a/4b, 1 tam 18mm -> 1 o)
+const parsedA4b = parseRackSlot('a - 4b');
+check('parseRackSlot chuan hoa "a - 4b" thanh canonical A4b / display A-4b',
+    parsedA4b.isStandard && parsedA4b.canonical === 'A4b' && parsedA4b.display === 'A-4b' && parsedA4b.base === 'A4' && parsedA4b.sub === 'b');
+
+const rackBoards = [
+    { id: 'r1', board: { code: 'T18-1', thickness: 18, location: 'A1' } },
+    { id: 'r2', board: { code: 'T9-1', thickness: 9, location: 'A2a' } },
+    { id: 'r3', board: { code: 'T9-2', thickness: 9, location: 'A3' } },
+    { id: 'r4', board: { code: 'T18-DONE', thickness: 18, location: 'A4', market: { status: 'used' } } },
+];
+const { slots: rackSlots } = analyzeRackOccupancy(rackBoards);
+check('O A2a con trong nua o A2b cho tam 9mm, khong du cho tam 18mm',
+    evaluateSlotForThickness(rackSlots.A2, 9).suggestedCanonical === 'A2b'
+    && evaluateSlotForThickness(rackSlots.A2, 9).canPlace === true
+    && evaluateSlotForThickness(rackSlots.A2, 18).canPlace === false);
+
+const sugThin = suggestNextRackSlot(rackBoards, 9);
+const sugThick = suggestNextRackSlot(rackBoards, 18);
+check('Tu dong phat hien o trong: 9mm ghep vao A2b truoc, 18mm bo qua A1/A2/A3 da chiem chon A4 (vi da used)',
+    sugThin.canonical === 'A2b' && sugThick.canonical === 'A4');
+
+const batchAllocated = allocateSlotsSequentially(rackBoards, [
+    { code: 'NEW9-1', thickness: 9 },
+    { code: 'NEW9-2', thickness: 9 },
+    { code: 'NEW9-3', thickness: 9 },
+    { code: 'NEW18-1', thickness: 18 },
+]);
+check('Phan bo tuan tu khong trung: 9mm -> A2b, A3b, A4a; 18mm -> A5',
+    batchAllocated[0].location === 'A2b'
+    && batchAllocated[1].location === 'A3b'
+    && batchAllocated[2].location === 'A4a'
+    && batchAllocated[3].location === 'A5');
+
+const rackStats = summarizeRackStats(rackBoards);
+check('Thong ke ke A co 1 day, 2 nua o va 9 o trong',
+    rackStats.byRack.A.full === 1 && rackStats.byRack.A.half === 2 && rackStats.byRack.A.empty === 9);
+
+// 10. Cap nhat anh thuc te & ghi chu qua PATCH /api/board-qr/:qrId/status
+const fakePhotoDataUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA==';
+const photoPatch = await pb.updateBoardQrStatus(webQrSync.qr_id, {
+    market_status: 'available',
+    location: 'B5b',
+    photo_data_url: fakePhotoDataUrl,
+    description: 'Ảnh thực tế tại kệ B-5b',
+});
+check('PATCH /board-qr/:qrId/status cap nhat anh thuc te + vi tri + mo ta thanh cong',
+    photoPatch.ok === true && photoPatch.location === 'B5b'
+    && photoPatch.photo_data_url === fakePhotoDataUrl && photoPatch.description === 'Ảnh thực tế tại kệ B-5b');
+
+const pubPhotoCheck = await (await fetch(`https://cf.local/api/board-qr/public/${webQrSync.qr_id}`)).json();
+check('Quet QR cong khai tra ve dung anh thuc te moi nhat',
+    pubPhotoCheck.photo_data_url === fakePhotoDataUrl && pubPhotoCheck.location === 'B5b');
+
+// 11. Xoa tam van kho qua DELETE /api/board-qr/:id & DELETE /api/sketchup/boards/:id (xoa luon R2 .SKP + tombstone)
+const delWebBoard = await pb.deleteBoardQr(webQrSync.qr_id);
+check('DELETE /api/board-qr/:id xoa sach board_qr, survey_items & ghi tombstone',
+    delWebBoard.ok === true && delWebBoard.deleted_qr_id === webQrSync.qr_id && delWebBoard.deleted_doc_id === 'd_web_board_1');
+
+const afterDelPub = await fetch(`https://cf.local/api/board-qr/public/${webQrSync.qr_id}`);
+check('Sau khi xoa QR khong con ton tai (404)', afterDelPub.status === 404);
+
+const delSkpRes = await fetch(`https://cf.local/api/sketchup/boards/${encodeURIComponent(bItem.qr_id)}`, {
+    method: 'DELETE',
+    headers: { Authorization: kts2Tok },
+});
+const delSkpJson = await delSkpRes.json();
+const afterDelSkpFile = await fetch(`https://cf.local/api/board-qr/public/${bItem.qr_id}/file?fmt=skp`);
+check('DELETE /api/sketchup/boards/:id xoa ca board_qr va file .SKP tren R2',
+    delSkpRes.status === 200 && delSkpJson.ok === true && afterDelSkpFile.status === 404);
 
 console.log(`\n===== SKETCHUP BRIDGE & BOARD QR E2E TEST: ${pass} pass, ${fail} fail =====`);
 if (fail > 0) process.exit(1);

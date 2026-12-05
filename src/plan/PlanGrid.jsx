@@ -47,8 +47,8 @@ const PlanGrid = ({ stageScale, stagePos, stageSize, contentBounds, gridMinor = 
                     if (showMinor) drawLines(gridMinor, 'rgba(255,255,255,0.06)', 1);
                     drawLines(gridMajor, 'rgba(255,255,255,0.16)', 1);
                 } else {
-                    if (showMinor) drawLines(gridMinor, '#eef2f7', 1);
-                    drawLines(gridMajor, '#dbe3ec', 1);
+                    if (showMinor) drawLines(gridMinor, '#f3f6fa', 1);
+                    drawLines(gridMajor, '#e2e8f0', 1);
                 }
             }}
             hitFunc={(ctx, shape) => {

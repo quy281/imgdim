@@ -1,39 +1,131 @@
 import React from 'react';
 import { Group, Line, Arc, Circle, Label, Tag, Text } from 'react-konva';
-import { wallQuad, dist, wallSegments, wallOutwardNormal } from '../lib/geometry';
+import {
+    wallQuad, dist, wallSegments, wallOutwardNormal,
+    computeNodeLabels, computeNodeCornerOffset, computeProximityGuides,
+} from '../lib/geometry';
 
-const WALL_FILL_CAD = '#334155';
 const WALL_FILL_PRES = '#8f949a';
 const WALL_OUTLINE_PRES = '#1e293b';
 const WALL_SELECTED = '#2563eb';
+const WALL_SEQ_ACTIVE = '#dc2626';
 const FONT = "'Plus Jakarta Sans', -apple-system, 'Segoe UI', Roboto, Arial, sans-serif";
 
+const HATCH_CACHE = new Map();
+
+/** Tạo ô hatch gạch chéo 45° phong cách kiến trúc CAD chuyên nghiệp (nền sáng + nét chéo mảnh) */
+function getWallHatchCanvas(bg = '#f8fafc', stroke = '#94a3b8') {
+    if (typeof document === 'undefined') return null;
+    const key = `${bg}|${stroke}`;
+    if (HATCH_CACHE.has(key)) return HATCH_CACHE.get(key);
+    const sz = 16;
+    const c = document.createElement('canvas');
+    c.width = sz;
+    c.height = sz;
+    const ctx = c.getContext('2d');
+    if (!ctx) return null;
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, sz, sz);
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    // 2 đường gạch chéo 45° nối khớp hoàn hảo qua biên ô lặp
+    ctx.moveTo(-2, sz + 2);
+    ctx.lineTo(sz + 2, -2);
+    ctx.moveTo(-2, 2);
+    ctx.lineTo(2, -2);
+    ctx.moveTo(sz - 2, sz + 2);
+    ctx.lineTo(sz + 2, sz - 2);
+    ctx.stroke();
+    HATCH_CACHE.set(key, c);
+    return c;
+}
+
+function circlePolyPoints(cx, cy, r, segs = 18) {
+    const pts = [];
+    for (let i = 0; i < segs; i++) {
+        const a = (i / segs) * Math.PI * 2;
+        pts.push(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+    }
+    return pts;
+}
+
+/** Góc quay chữ theo chiều tường luôn dễ đọc (không bị lộn ngược) */
+function readableDimRotation(ux, uy) {
+    let deg = Math.atan2(uy, ux) * (180 / Math.PI);
+    if (deg > 90 || deg <= -90) deg += 180;
+    return deg;
+}
+
 /**
- * Wall graph renderer: thick wall quads, joint patches, dimension labels,
- * door/window openings, node handles for the selected wall.
- *
- * Taps are delegated upward — the editor decides what a tap means per mode:
- *   onWallTap(wallId, t)  — wall body (t = param along centerline 0..1)
- *   onLabelTap(wallId)    — dimension label
- *   onOpeningTap(wallId, openingId)
- *   onNodeDrag(nodeId, pos, commit)
+ * Wall graph renderer:
+ * - Chế độ Kỹ thuật ('cad'): nền tường gạch chéo 45° CAD + viền xám + đường lòng trong đen đậm + chữ cái góc A, B, C...
+ *   + phân biệt số đo `≈ ước` (xám) vs đã đo (đen đậm) + các mức DIM 0..3 + gióng khoảng cách xanh dương.
+ * - Chế độ Trình bày ('presentation'): tường poché xám đậm kiến trúc.
  */
 const WallsLayer = ({
-    plan, scale, sel, listening, showHandles, themeMode = 'presentation',
+    plan, scale, sel, listening, showHandles,
+    themeMode = 'cad',
+    dimLevel = 2,
+    activeSeqWallId = null,
+    activeNodeId = null,
     onWallTap, onLabelTap, onOpeningTap, onSegmentTap, onNodeDrag, snapFn,
 }) => {
     const inv = 1 / scale;
-    const isPres = themeMode !== 'cad';
-    const wallFill = isPres ? WALL_FILL_PRES : WALL_FILL_CAD;
+    const isPres = themeMode === 'presentation';
     const nodeById = new Map(plan.nodes.map(n => [n.id, n]));
     const nodeTh = new Map();
+    const nodeDeg = new Map();
+    const nodeWalls = new Map();
     for (const w of plan.walls) {
-        for (const id of [w.a, w.b]) nodeTh.set(id, Math.max(nodeTh.get(id) || 0, w.thickness));
+        for (const id of [w.a, w.b]) {
+            nodeTh.set(id, Math.max(nodeTh.get(id) || 0, w.thickness));
+            nodeDeg.set(id, (nodeDeg.get(id) || 0) + 1);
+            if (!nodeWalls.has(id)) nodeWalls.set(id, []);
+            nodeWalls.get(id).push(w.id);
+        }
     }
+
     const selWallId = sel?.kind === 'wall' ? sel.id : null;
     const selOpeningId = sel?.kind === 'opening' ? sel.id : null;
     const selWall = plan.walls.find(w => w.id === selWallId);
     const selNodeIds = selWall ? [...new Set([selWall.a, selWall.b])] : [];
+
+    const hatchNorm = !isPres ? getWallHatchCanvas('#f8fafc', '#94a3b8') : null;
+    const hatchSel = !isPres ? getWallHatchCanvas('#eff6ff', '#3b82f6') : null;
+    const hatchSeq = !isPres ? getWallHatchCanvas('#fef2f2', '#ef4444') : null;
+    const patScale = inv * 0.72;
+
+    const nodeLabels = !isPres ? computeNodeLabels(plan) : new Map();
+
+    // Xác định tường thuộc phòng nào để vẽ đường lòng trong đen đậm chuẩn xác
+    const wallGeos = plan.walls.map(w => {
+        const a = nodeById.get(w.a);
+        const b = nodeById.get(w.b);
+        if (!a || !b) return null;
+        const wallLen = dist(a, b);
+        if (wallLen <= 0) return null;
+        const quad = wallQuad(a, b, w.thickness);
+        const out = wallOutwardNormal(plan, w);
+        const h = (w.thickness || 110) / 2;
+
+        // Các phòng chứa tường này để xác định đường mặt trong sắc nét
+        const roomsContaining = (plan.rooms || []).filter(r => {
+            const ids = r?.nodeIds || [];
+            for (let i = 0; i < ids.length; i++) {
+                const u = ids[i], v = ids[(i + 1) % ids.length];
+                if ((u === w.a && v === w.b) || (u === w.b && v === w.a)) return true;
+            }
+            return false;
+        });
+
+        return {
+            w, a, b, wallLen,
+            quadPts: quad.flatMap(p => [p.x, p.y]),
+            ux: out.ux, uy: out.uy, nx: out.nx, ny: out.ny, h,
+            roomsContaining,
+        };
+    }).filter(Boolean);
 
     const tapWall = (w, e) => {
         e.cancelBubble = true;
@@ -50,19 +142,50 @@ const WallsLayer = ({
         onWallTap(w.id, t);
     };
 
-    const wallGeos = plan.walls.map(w => {
-        const a = nodeById.get(w.a);
-        const b = nodeById.get(w.b);
-        if (!a || !b) return null;
-        const wallLen = dist(a, b);
-        if (wallLen <= 0) return null;
-        const quad = wallQuad(a, b, w.thickness);
-        const ux = (b.x - a.x) / wallLen;
-        const uy = (b.y - a.y) / wallLen;
-        const nx = -uy, ny = ux;
-        const h = w.thickness / 2;
-        return { w, a, b, wallLen, quadPts: quad.flatMap(p => [p.x, p.y]), ux, uy, nx, ny, h };
-    }).filter(Boolean);
+    // Khoảng cách gióng xanh dương cho các đầu tường hở (giống ảnh mẫu ↕ 321, ↔ 61, ↕ 227)
+    const openEndGuides = [];
+    if (!isPres && dimLevel > 0) {
+        const seenGuideKeys = new Set();
+        const candidateNodeIds = new Set();
+        for (const [id, deg] of nodeDeg.entries()) {
+            if (deg === 1) candidateNodeIds.add(id);
+        }
+        if (selNodeIds.length) selNodeIds.forEach(id => candidateNodeIds.add(id));
+
+        for (const nid of candidateNodeIds) {
+            const pt = nodeById.get(nid);
+            if (!pt) continue;
+            const guides = computeProximityGuides(plan, pt, {
+                excludeNodeIds: new Set([nid]),
+                excludeWallIds: new Set(nodeWalls.get(nid) || []),
+                maxGapMm: 1200,
+                minGapMm: 6,
+            });
+            for (const g of guides) {
+                const dupKey = `${g.axis}_${Math.round(Math.min(g.x1, g.x2) / 5)}_${Math.round(Math.min(g.y1, g.y2) / 5)}_${g.val}`;
+                if (seenGuideKeys.has(dupKey)) continue;
+                seenGuideKeys.add(dupKey);
+                openEndGuides.push({ ...g, uniq: `${nid}_${g.key}` });
+                if (openEndGuides.length >= 6) break;
+            }
+            if (openEndGuides.length >= 6) break;
+        }
+    }
+
+    // Tính phủ bì ngoài toàn mặt bằng cho DIM 3
+    let overallBBox = null;
+    if (dimLevel >= 3 && wallGeos.length > 0) {
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const { a, b, h } of wallGeos) {
+            minX = Math.min(minX, a.x - h, b.x - h);
+            maxX = Math.max(maxX, a.x + h, b.x + h);
+            minY = Math.min(minY, a.y - h, b.y - h);
+            maxY = Math.max(maxY, a.y + h, b.y + h);
+        }
+        if (Number.isFinite(minX) && maxX > minX && maxY > minY) {
+            overallBBox = { minX, maxX, minY, maxY, w: Math.round(maxX - minX), h: Math.round(maxY - minY) };
+        }
+    }
 
     return (
         <Group listening={listening}>
@@ -74,8 +197,8 @@ const WallsLayer = ({
                             key={`outline-${w.id}`}
                             points={quadPts}
                             closed
-                            fill={w.id === selWallId ? '#1d4ed8' : WALL_OUTLINE_PRES}
-                            stroke={w.id === selWallId ? '#1d4ed8' : WALL_OUTLINE_PRES}
+                            fill={w.id === activeSeqWallId ? WALL_SEQ_ACTIVE : w.id === selWallId ? '#1d4ed8' : WALL_OUTLINE_PRES}
+                            stroke={w.id === activeSeqWallId ? WALL_SEQ_ACTIVE : w.id === selWallId ? '#1d4ed8' : WALL_OUTLINE_PRES}
                             strokeWidth={2.8 * inv}
                             lineJoin="round"
                         />
@@ -92,15 +215,36 @@ const WallsLayer = ({
                 </Group>
             )}
 
-            {/* Pass 2: Thân tường & khớp nối (poché xám kiến trúc trong chế độ trình bày) */}
+            {/* Pass 2: Thân tường & khớp nối (Hatch chéo 45° cho CAD / Poché xám cho Trình bày) */}
             {wallGeos.map(({ w, quadPts }) => {
+                const isSeq = w.id === activeSeqWallId;
                 const isSel = w.id === selWallId;
+                if (!isPres && hatchNorm) {
+                    const pat = isSeq ? hatchSeq : isSel ? hatchSel : hatchNorm;
+                    return (
+                        <Line
+                            key={w.id}
+                            points={quadPts}
+                            closed
+                            fillPatternImage={pat}
+                            fillPatternScaleX={patScale}
+                            fillPatternScaleY={patScale}
+                            stroke={isSeq ? WALL_SEQ_ACTIVE : isSel ? WALL_SELECTED : '#94a3b8'}
+                            strokeWidth={(isSeq || isSel ? 1.8 : 1.05) * inv}
+                            hitStrokeWidth={Math.max(w.thickness, 26 * inv)}
+                            onClick={(e) => tapWall(w, e)}
+                            onTap={(e) => tapWall(w, e)}
+                            onMouseEnter={(e) => { e.target.getStage().container().style.cursor = 'pointer'; }}
+                            onMouseLeave={(e) => { e.target.getStage().container().style.cursor = 'default'; }}
+                        />
+                    );
+                }
                 return (
                     <Line
                         key={w.id}
                         points={quadPts}
                         closed
-                        fill={isSel ? WALL_SELECTED : wallFill}
+                        fill={isSeq ? WALL_SEQ_ACTIVE : isSel ? WALL_SELECTED : WALL_FILL_PRES}
                         hitStrokeWidth={Math.max(w.thickness, 26 * inv)}
                         onClick={(e) => tapWall(w, e)}
                         onTap={(e) => tapWall(w, e)}
@@ -110,11 +254,71 @@ const WallsLayer = ({
                 );
             })}
 
-            {/* joint patches */}
-            {plan.nodes.map(n => nodeTh.has(n.id) ? (
-                <Circle key={`patch-${n.id}`} x={n.x} y={n.y} radius={nodeTh.get(n.id) / 2}
-                    fill={selNodeIds.includes(n.id) ? WALL_SELECTED : wallFill} listening={false} />
-            ) : null)}
+            {/* Joint patches ở góc: dùng đa giác tại toạ độ thế giới để pattern 45° nối liền mạch không lệch pha */}
+            {plan.nodes.map(n => {
+                if (!nodeTh.has(n.id)) return null;
+                const r = nodeTh.get(n.id) / 2;
+                const isSeqNode = activeSeqWallId && plan.walls.some(w => w.id === activeSeqWallId && (w.a === n.id || w.b === n.id));
+                const isSelNode = selNodeIds.includes(n.id);
+                if (!isPres && hatchNorm) {
+                    const pat = isSeqNode ? hatchSeq : isSelNode ? hatchSel : hatchNorm;
+                    return (
+                        <Line
+                            key={`patch-${n.id}`}
+                            points={circlePolyPoints(n.x, n.y, r)}
+                            closed
+                            fillPatternImage={pat}
+                            fillPatternScaleX={patScale}
+                            fillPatternScaleY={patScale}
+                            listening={false}
+                        />
+                    );
+                }
+                return (
+                    <Circle
+                        key={`patch-${n.id}`}
+                        x={n.x}
+                        y={n.y}
+                        radius={r}
+                        fill={isSeqNode ? WALL_SEQ_ACTIVE : isSelNode ? WALL_SELECTED : WALL_FILL_PRES}
+                        listening={false}
+                    />
+                );
+            })}
+
+            {/* Pass 2B (Chế độ Kỹ thuật): Đường nét đậm ở mặt trong phòng (giống nét đen sắc trong ảnh mẫu) */}
+            {!isPres && (
+                <Group listening={false}>
+                    {wallGeos.map(({ w, a, b, nx, ny, h, roomsContaining }) => {
+                        if (w.column) return null;
+                        const isSeq = w.id === activeSeqWallId;
+                        const isSel = w.id === selWallId;
+                        const innerColor = isSeq ? '#dc2626' : isSel ? '#1d4ed8' : '#0f172a';
+                        const sw = (isSeq || isSel ? 2.5 : 2.1) * inv;
+
+                        if (roomsContaining.length >= 2) {
+                            // Tường ngăn giữa 2 phòng: viền đậm cả 2 mặt
+                            return (
+                                <Group key={`in-${w.id}`}>
+                                    <Line points={[a.x - nx * h, a.y - ny * h, b.x - nx * h, b.y - ny * h]} stroke={innerColor} strokeWidth={sw} lineCap="square" />
+                                    <Line points={[a.x + nx * h, a.y + ny * h, b.x + nx * h, b.y + ny * h]} stroke={innerColor} strokeWidth={sw} lineCap="square" />
+                                </Group>
+                            );
+                        }
+                        // Mặt trong = phía đối diện pháp tuyến ngoài
+                        const ix = -nx * h, iy = -ny * h;
+                        return (
+                            <Line
+                                key={`in-${w.id}`}
+                                points={[a.x + ix, a.y + iy, b.x + ix, b.y + iy]}
+                                stroke={innerColor}
+                                strokeWidth={sw}
+                                lineCap="square"
+                            />
+                        );
+                    })}
+                </Group>
+            )}
 
             {/* Pass 3: Cửa đi & Cửa sổ nằm nổi sạch trên nền tường */}
             {wallGeos.map(({ w, a, b, ux, uy, nx, ny, h }) => (
@@ -125,13 +329,12 @@ const WallsLayer = ({
                     const p1x = cx - hw * ux, p1y = cy - hw * uy;
                     const p2x = cx + hw * ux, p2y = cy + hw * uy;
                     const isSelOp = op.id === selOpeningId;
-                    const opColor = isSelOp ? WALL_SELECTED : (isPres ? '#1e293b' : '#64748b');
+                    const opColor = isSelOp ? WALL_SELECTED : (isPres ? '#1e293b' : '#0f172a');
                     const opSubColor = isSelOp ? WALL_SELECTED : (isPres ? '#475569' : '#64748b');
                     const tapOp = (e) => { e.cancelBubble = true; onOpeningTap(w.id, op.id); };
 
                     return (
                         <Group key={op.id} onClick={tapOp} onTap={tapOp}>
-                            {/* khoảng trổ cửa sáng trên mặt tường */}
                             <Line
                                 points={[
                                     p1x + nx * h, p1y + ny * h,
@@ -140,37 +343,37 @@ const WallsLayer = ({
                                     p1x - nx * h, p1y - ny * h,
                                 ]}
                                 closed fill={isSelOp ? '#dbeafe' : (isPres ? '#f4f3ef' : '#ffffff')}
+                                stroke={!isPres ? '#94a3b8' : undefined}
+                                strokeWidth={!isPres ? 0.9 * inv : 0}
                                 hitStrokeWidth={Math.max(w.thickness * 1.5, 30 * inv)}
                             />
-                            {isPres && (
-                                <>
-                                    <Line points={[p1x + nx * h, p1y + ny * h, p1x - nx * h, p1y - ny * h]}
-                                        stroke={opColor} strokeWidth={1.3 * inv} listening={false} />
-                                    <Line points={[p2x + nx * h, p2y + ny * h, p2x - nx * h, p2y - ny * h]}
-                                        stroke={opColor} strokeWidth={1.3 * inv} listening={false} />
-                                </>
-                            )}
+                            <>
+                                <Line points={[p1x + nx * h, p1y + ny * h, p1x - nx * h, p1y - ny * h]}
+                                    stroke={opColor} strokeWidth={1.3 * inv} listening={false} />
+                                <Line points={[p2x + nx * h, p2y + ny * h, p2x - nx * h, p2y - ny * h]}
+                                    stroke={opColor} strokeWidth={1.3 * inv} listening={false} />
+                            </>
                             {op.type === 'door' ? (
                                 <>
-                                    <Line points={[p1x, p1y, p2x, p2y]}
-                                        stroke={opColor} strokeWidth={2 * inv} listening={false} />
+                                    <Line points={[p1x - nx * h, p1y - ny * h, p2x - nx * h, p2y - ny * h]}
+                                        stroke={opColor} strokeWidth={2.2 * inv} listening={false} />
                                     <Arc
                                         x={p1x} y={p1y}
                                         innerRadius={0}
                                         outerRadius={op.width}
                                         angle={90}
                                         rotation={Math.atan2(uy, ux) * 180 / Math.PI + (op.flipped ? -90 : 0)}
-                                        fill={isPres ? 'rgba(30,41,59,0.035)' : 'rgba(37,99,235,0.07)'}
-                                        stroke={opSubColor} strokeWidth={1.25 * inv}
+                                        fill={isPres ? 'rgba(30,41,59,0.035)' : 'rgba(15,23,42,0.025)'}
+                                        stroke={opSubColor} strokeWidth={1.15 * inv}
                                         listening={false}
                                     />
                                 </>
                             ) : (
                                 <>
                                     <Line points={[p1x + nx * h * 0.65, p1y + ny * h * 0.65, p2x + nx * h * 0.65, p2y + ny * h * 0.65]}
-                                        stroke={opColor} strokeWidth={1.6 * inv} listening={false} />
+                                        stroke={opColor} strokeWidth={1.5 * inv} listening={false} />
                                     <Line points={[p1x - nx * h * 0.65, p1y - ny * h * 0.65, p2x - nx * h * 0.65, p2y - ny * h * 0.65]}
-                                        stroke={opColor} strokeWidth={1.6 * inv} listening={false} />
+                                        stroke={opColor} strokeWidth={1.5 * inv} listening={false} />
                                     <Line points={[p1x, p1y, p2x, p2y]}
                                         stroke={opSubColor} strokeWidth={1 * inv} dash={isPres ? undefined : [4 * inv, 3 * inv]} listening={false} />
                                 </>
@@ -180,33 +383,73 @@ const WallsLayer = ({
                 })
             ))}
 
-            {/* Kích thước để ngoài thành kích thước 2 tầng: Tầng 1 chuỗi cạnh tường + cửa, Tầng 2 tổng chiều dài tường */}
-            {plan.walls.map(w => {
+            {/* Đường gióng khoảng cách xanh dương (↔ dx, ↕ dy) cho tường rời / điểm chọn */}
+            {!isPres && openEndGuides.map(g => {
+                const mx = (g.x1 + g.x2) / 2;
+                const my = (g.y1 + g.y2) / 2;
+                const isVert = g.axis === 'y';
+                const labelTxt = `${isVert ? '↕' : '↔'} ${g.val}`;
+                const arr = 4.5 * inv;
+                return (
+                    <Group key={`og-${g.uniq}`} listening={false}>
+                        <Line points={[g.x1, g.y1, g.x2, g.y2]} stroke="#0284c7" strokeWidth={1.25 * inv} />
+                        {isVert ? (
+                            <>
+                                <Line points={[g.x1 - arr, g.y1 + Math.sign(g.y2 - g.y1) * arr, g.x1, g.y1, g.x1 + arr, g.y1 + Math.sign(g.y2 - g.y1) * arr]} stroke="#0284c7" strokeWidth={1.2 * inv} />
+                                <Line points={[g.x2 - arr, g.y2 - Math.sign(g.y2 - g.y1) * arr, g.x2, g.y2, g.x2 + arr, g.y2 - Math.sign(g.y2 - g.y1) * arr]} stroke="#0284c7" strokeWidth={1.2 * inv} />
+                            </>
+                        ) : (
+                            <>
+                                <Line points={[g.x1 + Math.sign(g.x2 - g.x1) * arr, g.y1 - arr, g.x1, g.y1, g.x1 + Math.sign(g.x2 - g.x1) * arr, g.y1 + arr]} stroke="#0284c7" strokeWidth={1.2 * inv} />
+                                <Line points={[g.x2 - Math.sign(g.x2 - g.x1) * arr, g.y2 - arr, g.x2, g.y2, g.x2 - Math.sign(g.x2 - g.x1) * arr, g.y2 + arr]} stroke="#0284c7" strokeWidth={1.2 * inv} />
+                            </>
+                        )}
+                        <Label
+                            x={mx + (isVert ? 8 * inv : 0)}
+                            y={my + (isVert ? 0 : 12 * inv)}
+                            offsetX={isVert ? 0 : ((labelTxt.length * 5.8 + 6) / 2) * inv}
+                            offsetY={isVert ? 8 * inv : 0}
+                        >
+                            <Tag fill="rgba(255,255,255,0.9)" cornerRadius={3 * inv} />
+                            <Text text={labelTxt} fill="#0284c7" fontSize={10 * inv} padding={2 * inv} fontFamily={FONT} fontStyle="700" />
+                        </Label>
+                    </Group>
+                );
+            })}
+
+            {/* Kích thước theo cấp độ DIM 0..3 */}
+            {dimLevel > 0 && plan.walls.map(w => {
                 if (w.column) return null;
                 const { nx, ny, ux, uy, a, b, len } = wallOutwardNormal(plan, w);
                 if (!a || !b || len <= 0) return null;
+                const isSeq = w.id === activeSeqWallId;
                 const isSel = w.id === selWallId;
-                const hasOps = (w.openings || []).length > 0;
+                const hasOps = dimLevel >= 2 && (w.openings || []).length > 0;
                 const halfT = (w.thickness || 110) / 2;
-                const tier1Off = halfT + 24 * inv;
-                const tier2Off = halfT + (hasOps ? 52 : 24) * inv;
-                const extFrom = halfT + 3 * inv;
+                const tier1Off = halfT + 22 * inv;
+                const tier2Off = halfT + (hasOps ? 48 : 22) * inv;
+                const extFrom = halfT + 2 * inv;
                 const extPad = 5 * inv;
                 const tickSz = 4 * inv;
                 const tx = (ux + nx) * 0.7071 * tickSz;
                 const ty = (uy + ny) * 0.7071 * tickSz;
 
-                const label = String(Math.round(len));
+                const isMeasured = !!w.edited;
+                const rawNum = String(Math.round(len));
+                const label = isPres ? rawNum : (isMeasured ? rawNum : `≈${rawNum}`);
                 const tapLbl = (e) => { e.cancelBubble = true; onLabelTap(w.id); };
                 const segs = hasOps ? wallSegments(w, len).filter(s => s.len >= 1) : [];
-
                 const boundaryTs = hasOps
                     ? [...new Set([0, ...segs.flatMap(s => [s.from, s.to]), len])]
                     : [0, len];
 
+                const dimLineStroke = isSeq ? '#dc2626' : isSel ? '#2563eb' : (isPres ? '#475569' : (isMeasured ? '#334155' : '#94a3b8'));
+                const tickStroke = isSeq ? '#dc2626' : isSel ? '#2563eb' : (isPres ? '#0f172a' : (isMeasured ? '#0f172a' : '#94a3b8'));
+                const cadTextRot = readableDimRotation(ux, uy);
+
                 return (
                     <Group key={`lbl-${w.id}`}>
-                        {/* Đường dim Tầng 1 (khi có cửa: chuỗi đoạn + cửa nằm hoàn toàn ngoài tường) */}
+                        {/* Đường dim Tầng 1 (khi DIM >= 2 và tường có cửa) */}
                         {hasOps && (
                             <>
                                 <Line
@@ -214,7 +457,7 @@ const WallsLayer = ({
                                         a.x + nx * tier1Off - ux * 4 * inv, a.y + ny * tier1Off - uy * 4 * inv,
                                         b.x + nx * tier1Off + ux * 4 * inv, b.y + ny * tier1Off + uy * 4 * inv,
                                     ]}
-                                    stroke="#64748b" strokeWidth={1.1 * inv} listening={false}
+                                    stroke="#64748b" strokeWidth={1.0 * inv} listening={false}
                                 />
                                 {boundaryTs.map((tPos, bi) => {
                                     const bx = a.x + ux * tPos;
@@ -225,11 +468,11 @@ const WallsLayer = ({
                                         <Group key={`t1mk-${w.id}-${bi}`} listening={false}>
                                             <Line
                                                 points={[bx + nx * extFrom, by + ny * extFrom, d1x + nx * extPad, d1y + ny * extPad]}
-                                                stroke="rgba(100,116,139,0.5)" strokeWidth={0.9 * inv}
+                                                stroke="rgba(100,116,139,0.42)" strokeWidth={0.85 * inv}
                                             />
                                             <Line
                                                 points={[d1x - tx, d1y - ty, d1x + tx, d1y + ty]}
-                                                stroke="#475569" strokeWidth={1.5 * inv}
+                                                stroke="#475569" strokeWidth={1.35 * inv}
                                             />
                                         </Group>
                                     );
@@ -244,8 +487,8 @@ const WallsLayer = ({
                                             <Label key={`sg-${w.id}-${s.idx}`}
                                                 x={a.x + ux * c + nx * tier1Off}
                                                 y={a.y + uy * c + ny * tier1Off}
-                                                offsetX={((txt.length * 6 + 14) / 2) * inv}
-                                                offsetY={11 * inv}
+                                                offsetX={((txt.length * 6 + 12) / 2) * inv}
+                                                offsetY={10 * inv}
                                                 onClick={tapSeg}
                                                 onTap={tapSeg}
                                                 onMouseEnter={(e) => { e.target.getStage().container().style.cursor = 'text'; }}
@@ -253,11 +496,11 @@ const WallsLayer = ({
                                             >
                                                 <Tag
                                                     fill={isLocked ? '#ecfdf5' : '#ffffff'}
-                                                    stroke={isLocked ? '#059669' : '#2563eb'}
-                                                    strokeWidth={(isLocked ? 1.6 : 1.2) * inv}
-                                                    cornerRadius={6 * inv}
+                                                    stroke={isLocked ? '#059669' : '#94a3b8'}
+                                                    strokeWidth={(isLocked ? 1.5 : 1.0) * inv}
+                                                    cornerRadius={4 * inv}
                                                 />
-                                                <Text text={txt} fill={isLocked ? '#065f46' : '#1e40af'} fontSize={10 * inv} padding={4.5 * inv} fontFamily={FONT} fontStyle="700" />
+                                                <Text text={isLocked ? txt : `≈${txt}`} fill={isLocked ? '#065f46' : '#334155'} fontSize={9.5 * inv} padding={3.5 * inv} fontFamily={FONT} fontStyle="700" />
                                             </Label>
                                         );
                                     }
@@ -267,33 +510,33 @@ const WallsLayer = ({
                                         <Label key={`opd-${w.id}-${s.opId}`}
                                             x={a.x + ux * c + nx * tier1Off}
                                             y={a.y + uy * c + ny * tier1Off}
-                                            offsetX={((txt.length * 6 + 14) / 2) * inv}
-                                            offsetY={11 * inv}
+                                            offsetX={((txt.length * 6 + 12) / 2) * inv}
+                                            offsetY={10 * inv}
                                             onClick={tapOp}
                                             onTap={tapOp}
                                             onMouseEnter={(e) => { e.target.getStage().container().style.cursor = 'pointer'; }}
                                             onMouseLeave={(e) => { e.target.getStage().container().style.cursor = 'default'; }}
                                         >
                                             <Tag
-                                                fill={opSel ? 'rgba(37,99,235,0.94)' : '#eff6ff'}
-                                                stroke={opSel ? '#1d4ed8' : '#64748b'}
-                                                strokeWidth={1.1 * inv}
-                                                cornerRadius={6 * inv}
+                                                fill={opSel ? '#2563eb' : '#f1f5f9'}
+                                                stroke={opSel ? '#1d4ed8' : '#cbd5e1'}
+                                                strokeWidth={1.0 * inv}
+                                                cornerRadius={4 * inv}
                                             />
-                                            <Text text={txt} fill={opSel ? '#fff' : '#334155'} fontSize={10 * inv} padding={4.5 * inv} fontFamily={FONT} fontStyle="700" />
+                                            <Text text={txt} fill={opSel ? '#fff' : '#334155'} fontSize={9.5 * inv} padding={3.5 * inv} fontFamily={FONT} fontStyle="700" />
                                         </Label>
                                     );
                                 })}
                             </>
                         )}
 
-                        {/* Đường dim Tầng 2 (tổng tường — hoặc đường đơn ngoài tường khi chưa có cửa) */}
+                        {/* Đường dim tổng từng tường */}
                         <Line
                             points={[
                                 a.x + nx * tier2Off - ux * 4 * inv, a.y + ny * tier2Off - uy * 4 * inv,
                                 b.x + nx * tier2Off + ux * 4 * inv, b.y + ny * tier2Off + uy * 4 * inv,
                             ]}
-                            stroke={isSel ? '#2563eb' : '#475569'} strokeWidth={1.15 * inv} listening={false}
+                            stroke={dimLineStroke} strokeWidth={(isSeq || isSel ? 1.5 : 1.05) * inv} listening={false}
                         />
                         {[0, len].map((tEnd, ei) => {
                             const ex = a.x + ux * tEnd;
@@ -307,41 +550,141 @@ const WallsLayer = ({
                                             ex + nx * (hasOps ? tier1Off : extFrom), ey + ny * (hasOps ? tier1Off : extFrom),
                                             d2x + nx * extPad, d2y + ny * extPad,
                                         ]}
-                                        stroke="rgba(71,85,105,0.45)" strokeWidth={0.9 * inv}
+                                        stroke={isPres ? 'rgba(71,85,105,0.45)' : 'rgba(148,163,184,0.65)'}
+                                        strokeWidth={0.85 * inv}
                                     />
                                     <Line
                                         points={[d2x - tx, d2y - ty, d2x + tx, d2y + ty]}
-                                        stroke={isSel ? '#2563eb' : '#0f172a'} strokeWidth={1.6 * inv}
+                                        stroke={tickStroke} strokeWidth={1.45 * inv}
                                     />
                                 </Group>
                             );
                         })}
 
-                        <Label
-                            x={(a.x + b.x) / 2 + nx * tier2Off}
-                            y={(a.y + b.y) / 2 + ny * tier2Off}
-                            offsetX={((label.length * 6.5 + 18) / 2) * inv}
-                            offsetY={13 * inv}
-                            onClick={tapLbl}
-                            onTap={tapLbl}
-                            onMouseEnter={(e) => { e.target.getStage().container().style.cursor = 'text'; }}
-                            onMouseLeave={(e) => { e.target.getStage().container().style.cursor = 'default'; }}
-                        >
-                            <Tag fill={isSel ? 'rgba(37,99,235,0.92)' : w.edited ? '#fecaca' : 'rgba(15,23,42,0.82)'} cornerRadius={12 * inv} />
-                            <Text text={label} fill={isSel ? '#fef08a' : w.edited ? '#dc2626' : '#fef08a'}
-                                fontSize={11.5 * inv} padding={6 * inv} fontFamily={FONT} fontStyle="700" />
-                        </Label>
+                        {isPres ? (
+                            <Label
+                                x={(a.x + b.x) / 2 + nx * tier2Off}
+                                y={(a.y + b.y) / 2 + ny * tier2Off}
+                                offsetX={((label.length * 6.5 + 18) / 2) * inv}
+                                offsetY={13 * inv}
+                                onClick={tapLbl}
+                                onTap={tapLbl}
+                                onMouseEnter={(e) => { e.target.getStage().container().style.cursor = 'text'; }}
+                                onMouseLeave={(e) => { e.target.getStage().container().style.cursor = 'default'; }}
+                            >
+                                <Tag fill={isSeq ? '#dc2626' : isSel ? 'rgba(37,99,235,0.92)' : w.edited ? '#fecaca' : 'rgba(15,23,42,0.82)'} cornerRadius={12 * inv} />
+                                <Text text={label} fill={isSeq ? '#fff' : isSel ? '#fef08a' : w.edited ? '#dc2626' : '#fef08a'}
+                                    fontSize={11.5 * inv} padding={6 * inv} fontFamily={FONT} fontStyle="700" />
+                            </Label>
+                        ) : (
+                            <Label
+                                x={(a.x + b.x) / 2 + nx * (tier2Off + 9 * inv)}
+                                y={(a.y + b.y) / 2 + ny * (tier2Off + 9 * inv)}
+                                rotation={cadTextRot}
+                                offsetX={((label.length * 6.2 + 12) / 2) * inv}
+                                offsetY={9.5 * inv}
+                                onClick={tapLbl}
+                                onTap={tapLbl}
+                                onMouseEnter={(e) => { e.target.getStage().container().style.cursor = 'text'; }}
+                                onMouseLeave={(e) => { e.target.getStage().container().style.cursor = 'default'; }}
+                            >
+                                <Tag
+                                    fill={isSeq ? '#dc2626' : isSel ? '#eff6ff' : 'rgba(255,255,255,0.88)'}
+                                    stroke={isSeq ? '#b91c1c' : isSel ? '#2563eb' : undefined}
+                                    strokeWidth={(isSeq || isSel ? 1.1 : 0) * inv}
+                                    cornerRadius={4 * inv}
+                                />
+                                <Text
+                                    text={label}
+                                    fill={isSeq ? '#ffffff' : isSel ? '#1d4ed8' : (isMeasured ? '#0f172a' : '#64748b')}
+                                    fontSize={10.5 * inv}
+                                    padding={3.5 * inv}
+                                    fontFamily={FONT}
+                                    fontStyle={isMeasured || isSeq || isSel ? '700' : '600'}
+                                />
+                            </Label>
+                        )}
                     </Group>
                 );
             })}
 
-            {/* node handles of the selected wall */}
+            {/* DIM 3: Phủ bì tổng thể mặt bằng (ngang trên + dọc trái) */}
+            {dimLevel >= 3 && overallBBox && (
+                <Group listening={false}>
+                    {/* Tổng ngang phía trên */}
+                    {(() => {
+                        const y = overallBBox.minY - 76 * inv;
+                        const x1 = overallBBox.minX, x2 = overallBBox.maxX;
+                        const txt = `PHỦ BÌ ${overallBBox.w}`;
+                        return (
+                            <>
+                                <Line points={[x1, overallBBox.minY - 12 * inv, x1, y - 6 * inv]} stroke="rgba(15,23,42,0.35)" strokeWidth={0.9 * inv} />
+                                <Line points={[x2, overallBBox.minY - 12 * inv, x2, y - 6 * inv]} stroke="rgba(15,23,42,0.35)" strokeWidth={0.9 * inv} />
+                                <Line points={[x1, y, x2, y]} stroke="#0f172a" strokeWidth={1.35 * inv} />
+                                <Label x={(x1 + x2) / 2} y={y} offsetX={((txt.length * 6.2 + 16) / 2) * inv} offsetY={11 * inv}>
+                                    <Tag fill="#f8fafc" stroke="#334155" strokeWidth={1 * inv} cornerRadius={4 * inv} />
+                                    <Text text={txt} fill="#0f172a" fontSize={10.5 * inv} padding={4 * inv} fontFamily={FONT} fontStyle="700" />
+                                </Label>
+                            </>
+                        );
+                    })()}
+                    {/* Tổng dọc bên trái */}
+                    {(() => {
+                        const x = overallBBox.minX - 76 * inv;
+                        const y1 = overallBBox.minY, y2 = overallBBox.maxY;
+                        const txt = `PHỦ BÌ ${overallBBox.h}`;
+                        return (
+                            <>
+                                <Line points={[overallBBox.minX - 12 * inv, y1, x - 6 * inv, y1]} stroke="rgba(15,23,42,0.35)" strokeWidth={0.9 * inv} />
+                                <Line points={[overallBBox.minX - 12 * inv, y2, x - 6 * inv, y2]} stroke="rgba(15,23,42,0.35)" strokeWidth={0.9 * inv} />
+                                <Line points={[x, y1, x, y2]} stroke="#0f172a" strokeWidth={1.35 * inv} />
+                                <Label x={x} y={(y1 + y2) / 2} rotation={-90} offsetX={((txt.length * 6.2 + 16) / 2) * inv} offsetY={11 * inv}>
+                                    <Tag fill="#f8fafc" stroke="#334155" strokeWidth={1 * inv} cornerRadius={4 * inv} />
+                                    <Text text={txt} fill="#0f172a" fontSize={10.5 * inv} padding={4 * inv} fontFamily={FONT} fontStyle="700" />
+                                </Label>
+                            </>
+                        );
+                    })()}
+                </Group>
+            )}
+
+            {/* Chữ cái đánh dấu đỉnh góc A, B, C... (chế độ Kỹ thuật) */}
+            {!isPres && plan.nodes.map(n => {
+                if (!nodeTh.has(n.id)) return null;
+                const lbl = nodeLabels.get(n.id);
+                if (!lbl) return null;
+                const off = computeNodeCornerOffset(plan, n.id);
+                const rDist = (nodeTh.get(n.id) || 110) / 2 + 14 * inv;
+                const lx = n.x + off.x * rDist;
+                const ly = n.y + off.y * rDist;
+                const isActive = activeNodeId === n.id;
+                return (
+                    <Group key={`nlbl-${n.id}`} listening={false}>
+                        {isActive && (
+                            <Circle x={n.x} y={n.y} radius={6.5 * inv} fill="#f97316" stroke="#ffffff" strokeWidth={2 * inv} />
+                        )}
+                        <Text
+                            text={lbl}
+                            x={lx - 8 * inv}
+                            y={ly - 6 * inv}
+                            width={16 * inv}
+                            align="center"
+                            fontSize={11 * inv}
+                            fontFamily={FONT}
+                            fontStyle="700"
+                            fill="#334155"
+                        />
+                    </Group>
+                );
+            })}
+
+            {/* Node handles of the selected wall */}
             {showHandles && selWall && selNodeIds.map(id => {
                 const n = nodeById.get(id);
                 if (!n) return null;
                 return (
                     <Circle key={`h-${id}`} name="handle" x={n.x} y={n.y}
-                        radius={11 * inv} fill="#10b981" stroke="#fff" strokeWidth={2.5 * inv}
+                        radius={10 * inv} fill="#f97316" stroke="#fff" strokeWidth={2.5 * inv}
                         hitStrokeWidth={30 * inv} draggable
                         onDragStart={(e) => { e.cancelBubble = true; }}
                         onDragMove={(e) => {

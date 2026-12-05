@@ -3,7 +3,7 @@ import {
     FolderOpen, Plus, Settings, MoreVertical, Pencil, Trash2,
     Cloud, CloudOff, RefreshCw, LogIn, LogOut, CheckCircle2,
     Share2, ListChecks, Users, Lock, ShieldCheck, Check, KeyRound, Inbox, AlertCircle,
-    UserPlus, Store, PackageOpen, Grid2X2, List, Images, PencilRuler, Boxes, Scan,
+    UserPlus, Store, PackageOpen, Grid2X2, List, Images, PencilRuler, Boxes, Scan, QrCode,
 } from 'lucide-react';
 import Sheet from '../ui/Sheet';
 import TextSheet from '../ui/TextSheet';
@@ -30,7 +30,7 @@ export default function ProjectsScreen({
     projects, projectStats = {}, account, syncBusy, syncMsg, syncError, lastSyncAt,
     onOpen, onCreate, onRename, onDelete, onSetScope, onShare,
     onSync, onOpenSyncStatus, onOpenTeamAdmin, onOpenCustomerInbox, customerInboxCount,
-    onLogin, onLogout, onTeamChange, onOpenExperience, onOpenBoardInventory, onOpenBoardMarket, onOpenCatalogAdmin, boardMarketCount = 0,
+    onLogin, onLogout, onTeamChange, onOpenExperience, onOpenBoardInventory, onOpenBoardMarket, onOpenCatalogAdmin, onOpenQrScanner, boardMarketCount = 0,
 }) {
     const [textSheet, setTextSheet] = useState(null);
     const [confirm, setConfirm] = useState(null);
@@ -148,6 +148,9 @@ export default function ProjectsScreen({
                     <button className="module-tab on">Khảo sát</button>
                     <button className="module-tab" onClick={onOpenBoardInventory}>
                         <PackageOpen size={15} /> Quản lý ván
+                    </button>
+                    <button className="module-tab" onClick={onOpenQrScanner} title="Quét tem QR Kho Ván để đưa vào hàng chờ SketchUp">
+                        <QrCode size={15} /> Quét QR
                     </button>
                     <button className="module-tab" onClick={onOpenBoardMarket}>
                         <Store size={15} /> Sàn trao đổi ván dư

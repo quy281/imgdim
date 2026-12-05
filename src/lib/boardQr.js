@@ -8,7 +8,11 @@ export const THERMAL_LABEL_FORMATS = [
     { key: '100x70', label: 'Tem nhiệt 100 × 70 mm (Xưởng lớn)', wMm: 100, hMm: 70, compact: false },
 ];
 
-export const WAREHOUSE_LOCATIONS = ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'B1', 'B2', 'B3', 'B4', 'C1', 'C2', 'C3'];
+export const WAREHOUSE_LOCATIONS = [
+    ...Array.from({ length: 12 }, (_, i) => `A${i + 1}`),
+    ...Array.from({ length: 12 }, (_, i) => `B${i + 1}`),
+    ...Array.from({ length: 12 }, (_, i) => `C${i + 1}`),
+];
 
 export const BOARD_STATUS_LABELS = {
     available: 'Còn trong kho',
