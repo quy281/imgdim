@@ -5,7 +5,7 @@ import {
     MessageSquareText, Settings2, Trash2, X, Pencil, FlipHorizontal2, Image as ImageIcon, FileDown,
     ClipboardList, Check, Sofa, RotateCw, Maximize2, LayoutTemplate, Frame, Columns3,
     MapPin, Box, Move, Boxes, FileSpreadsheet, RefreshCw, Lock, Unlock,
-    Bluetooth, CheckSquare, Calculator, Scissors, LayoutGrid, Compass, Layers,
+    Bluetooth, CheckSquare, Calculator, Scissors, LayoutGrid, Compass, Layers, SlidersHorizontal,
 } from 'lucide-react';
 import PlanGrid from '../plan/PlanGrid';
 import RoomFloorsLayer from '../plan/RoomFloorsLayer';
@@ -142,8 +142,23 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
     const [showBoqModal, setShowBoqModal] = useState(false);
     const [showStairModal, setShowStairModal] = useState(false);
     const [showArrangeModal, setShowArrangeModal] = useState(false);
+    const [showToolsSheet, setShowToolsSheet] = useState(false);
     const [angleRoom, setAngleRoom] = useState(null);
     const [finishRoom, setFinishRoom] = useState(null);
+
+    const DIM_LABELS = [
+        'DIM 0: Ẩn kích thước tường',
+        'DIM 1: Kích thước tường',
+        'DIM 2: Tường + chia đoạn cửa',
+        'DIM 3: Tường + chia đoạn + phủ bì tổng',
+    ];
+    const cycleDimLevel = () => {
+        setDimLevel(prev => {
+            const next = (prev + 1) % 4;
+            toast(DIM_LABELS[next], 'ok');
+            return next;
+        });
+    };
 
     useEffect(() => subscribeLaser(setLaserState), []);
 
@@ -1192,35 +1207,18 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                         <MapPin size={12} /> {hasLocation(doc) ? formatLocation(doc.location) : 'Lấy vị trí'}
                     </div>
                 </button>
-                <button
-                    className="icon-btn"
-                    title="Kết nối Thước Laser Bluetooth (Leica / Bosch)"
-                    style={laserState.status === 'connected' ? { color: '#059669', background: '#ecfdf5' } : laserBuffered ? { color: '#0284c7', background: '#f0f9ff' } : {}}
-                    onClick={() => setShowLaserModal(true)}
-                >
-                    <Bluetooth size={19} />
-                    {(laserState.status === 'connected' || laserBuffered) && (
-                        <span style={{ position: 'absolute', top: 5, right: 5, width: 7, height: 7, borderRadius: '50%', background: laserState.status === 'connected' ? '#10b981' : '#0284c7' }} />
-                    )}
-                </button>
-                <button className="icon-btn" title="Tổng kết khảo sát & Kiểm tra sai số" onClick={() => setShowSummaryModal(true)}>
-                    <CheckSquare size={19} />
-                </button>
-                <button className="icon-btn" title="Dự toán & Bảng giá" onClick={() => setShowBoqModal(true)}>
-                    <Calculator size={19} />
-                </button>
-                <button className="icon-btn" style={{ opacity: canUndo ? 1 : .3 }} onClick={undo}><Undo2 size={20} /></button>
-                <button className="icon-btn" style={{ opacity: canRedo ? 1 : .3 }} onClick={redo}><Redo2 size={20} /></button>
-                <button className="icon-btn" onClick={() => setShowSettings(true)}><Settings2 size={20} /></button>
+                <button className="icon-btn" style={{ opacity: canUndo ? 1 : .3 }} onClick={undo} title="Hoàn tác"><Undo2 size={20} /></button>
+                <button className="icon-btn" style={{ opacity: canRedo ? 1 : .3 }} onClick={redo} title="Làm lại"><Redo2 size={20} /></button>
+                <button className="icon-btn" onClick={() => setShowSettings(true)} title="Thiết lập vẽ"><Settings2 size={20} /></button>
                 <button className={`icon-btn${showNotes ? ' icon-btn-on' : ''}`}
                     style={showNotes ? { color: 'var(--blue)', background: 'var(--blue-soft)' } : {}}
-                    onClick={() => setShowNotes(v => !v)}>
+                    onClick={() => setShowNotes(v => !v)} title="Ghi chú">
                     <ClipboardList size={20} />
                     {(doc.notes || []).length > 0 && (
                         <span style={{ position: 'absolute', top: 5, right: 5, width: 8, height: 8, borderRadius: '50%', background: 'var(--blue)' }} />
                     )}
                 </button>
-                <button className="icon-btn" style={{ color: 'var(--red-dark)' }} onClick={() => setShowExport(true)}><Share2 size={20} /></button>
+                <button className="icon-btn" style={{ color: 'var(--red-dark)' }} onClick={() => setShowExport(true)} title="Xuất mặt bằng & Phối cảnh"><Share2 size={20} /></button>
             </div>
 
             {/* Layout Xuất Bản Vẽ KT */}
@@ -1262,51 +1260,54 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
 
             {/* Mode banner */}
             <div className={`mode-banner ${isEditingFurn ? 'furn-edit' : mode}`}>
-                <span>{bannerText()}</span>
-                <span className="spacer" />
-                {continuousKind && (
-                    <button className="banner-btn solid" onClick={() => setContinuousKind(null)}>✓ Xong đặt liên tiếp</button>
-                )}
-                {mode === 'editKT' && doc.plan.walls.length > 0 && (
-                    <button className="banner-btn solid" onClick={() => startSeqMeasure()}>
-                        <Ruler size={13} /> Đo lần lượt tất cả
-                    </button>
-                )}
-                {mode === 'select' && !continuousKind && has3DContent && (
-                    <>
-                        {doc.plan.walls.length > 0 && (
-                            <button className="banner-btn" onClick={() => startSeqMeasure()} title="Đo lần lượt từng tường kèm thước laser">
-                                <Ruler size={13} /> Đo lần lượt
+                <span className="mode-banner-text">{bannerText()}</span>
+                <div className="mode-banner-actions">
+                    {continuousKind && (
+                        <button className="banner-btn solid" onClick={() => setContinuousKind(null)}>✓ Xong</button>
+                    )}
+                    {mode === 'editKT' && doc.plan.walls.length > 0 && (
+                        <button className="banner-btn solid" onClick={() => startSeqMeasure()}>
+                            <Ruler size={13} /> Đo lần lượt
+                        </button>
+                    )}
+                    {mode === 'select' && !continuousKind && (
+                        <>
+                            {has3DContent && (
+                                <button className="banner-btn solid-emerald" onClick={() => setRoom3dTarget('all')}>
+                                    <Box size={14} /> 3D Phòng
+                                </button>
+                            )}
+                            {has3DContent && (
+                                <button className="banner-btn" onClick={() => setShowLayoutModal(true)} title="Xuất Layout Mặt Bằng + Kích Thước">
+                                    <FileSpreadsheet size={13} /> Layout
+                                </button>
+                            )}
+                            <button
+                                className="banner-btn"
+                                onClick={() => setShowToolsSheet(true)}
+                                title="Công cụ khảo sát: Đo lần lượt, Laser Bluetooth, Mặt cắt, Sắp xếp, Tổng kết, Dự toán"
+                                style={(laserState.status === 'connected' || laserBuffered) ? { borderColor: '#059669', color: '#059669' } : undefined}
+                            >
+                                <SlidersHorizontal size={13} /> Công cụ
+                                {(laserState.status === 'connected' || laserBuffered) && (
+                                    <span className="banner-dot" style={{ background: laserState.status === 'connected' ? '#10b981' : '#0284c7' }} />
+                                )}
                             </button>
-                        )}
-                        <button className="banner-btn" onClick={() => setShowStairModal(true)} title="Mặt cắt gầm cầu thang">
-                            <Scissors size={13} /> Mặt cắt
-                        </button>
-                        {doc.plan.walls.length > 0 && (
-                            <button className="banner-btn" onClick={() => setShowArrangeModal(true)} title="Sắp xếp & ghép các cụm phòng">
-                                <LayoutGrid size={13} /> Sắp xếp
-                            </button>
-                        )}
-                        <button className="banner-btn" onClick={() => setShowLayoutModal(true)}>
-                            <FileSpreadsheet size={14} /> Layout KT
-                        </button>
-                        <button className="banner-btn solid-emerald" onClick={() => setRoom3dTarget('all')}>
-                            <Box size={14} /> 3D Phòng
-                        </button>
-                    </>
-                )}
-                {mode === 'draw' && (
-                    <button className="banner-btn" onClick={openTemplatePicker}>▦ Template</button>
-                )}
-                {mode === 'draw' && chain && (
-                    <>
-                        <button className="banner-btn" onClick={() => { setChain(null); setPreview(null); }}>Điểm mới</button>
-                        <button className="banner-btn solid" onClick={() => setMode('select')}>✓ Xong</button>
-                    </>
-                )}
-                {mode !== 'select' && !(mode === 'draw' && chain) && (
-                    <button className="banner-btn" onClick={() => setMode('select')}>✕ Thoát</button>
-                )}
+                        </>
+                    )}
+                    {mode === 'draw' && (
+                        <button className="banner-btn" onClick={openTemplatePicker}>▦ Template</button>
+                    )}
+                    {mode === 'draw' && chain && (
+                        <>
+                            <button className="banner-btn" onClick={() => { setChain(null); setPreview(null); }}>Điểm mới</button>
+                            <button className="banner-btn solid" onClick={() => setMode('select')}>✓ Xong</button>
+                        </>
+                    )}
+                    {mode !== 'select' && !(mode === 'draw' && chain) && (
+                        <button className="banner-btn" onClick={() => setMode('select')}>✕ Thoát</button>
+                    )}
+                </div>
             </div>
 
             {/* Canvas */}
@@ -1515,19 +1516,14 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                 )}
 
                 <div className="canvas-top-right-hud">
-                    <div className="canvas-dim-hud mkg-segmented" role="group" aria-label="Mức hiển thị kích thước">
-                        {[0, 1, 2, 3].map(lv => (
-                            <button
-                                key={lv}
-                                type="button"
-                                className={`mkg-segmented-tab ${dimLevel === lv ? 'active' : ''}`}
-                                onClick={() => setDimLevel(lv)}
-                                title={lv === 0 ? 'Ẩn DIM tường' : lv === 1 ? 'DIM 1: Kích thước tường' : lv === 2 ? 'DIM 2: Tường + chia đoạn cửa' : 'DIM 3: Tường + chia đoạn + phủ bì tổng'}
-                            >
-                                DIM {lv}
-                            </button>
-                        ))}
-                    </div>
+                    <button
+                        type="button"
+                        className={`canvas-dim-cycle${dimLevel === 0 ? ' is-off' : ''}`}
+                        onClick={cycleDimLevel}
+                        title={`${DIM_LABELS[dimLevel]} · Bấm để đổi mức DIM (0→3)`}
+                    >
+                        {dimLevel === 0 ? 'DIM Ẩn' : `DIM ${dimLevel}`}
+                    </button>
                     <div className="canvas-theme-hud mkg-segmented" role="group" aria-label="Kiểu hiển thị bản vẽ">
                         <button
                             type="button"
@@ -1705,10 +1701,117 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                 onClose={() => setShowArrangeModal(false)}
             />
 
+            {/* Công cụ khảo sát (gom gọn để menu trên thoáng, giữ nút 3D Phòng luôn nổi bật) */}
+            <Sheet open={showToolsSheet} onClose={() => setShowToolsSheet(false)}
+                title="Công cụ khảo sát"
+                sub="Đo laser, kiểm tra sai số, mặt cắt, dự toán & phối cảnh">
+                {has3DContent && (
+                    <button className="sheet-row" onClick={() => { setShowToolsSheet(false); setRoom3dTarget('all'); }}>
+                        <Box size={19} style={{ color: 'var(--ok)' }} />
+                        <div style={{ flex: 1 }}>
+                            Xem góc 3D phòng (360°)
+                            <div className="sub">Phối cảnh 3D tường, cửa &amp; nội thất toàn mặt bằng</div>
+                        </div>
+                    </button>
+                )}
+                {doc.plan.walls.length > 0 && (
+                    <button className="sheet-row" onClick={() => { setShowToolsSheet(false); startSeqMeasure(); }}>
+                        <Ruler size={19} style={{ color: 'var(--blue)' }} />
+                        <div style={{ flex: 1 }}>
+                            Đo lần lượt từng tường
+                            <div className="sub">
+                                {(doc.plan.walls || []).filter(w => !w.column && w.edited).length}/{(doc.plan.walls || []).filter(w => !w.column).length} tường đã nhập số đo lọt lòng
+                            </div>
+                        </div>
+                    </button>
+                )}
+                <button className="sheet-row" onClick={() => { setShowToolsSheet(false); setShowLaserModal(true); }}>
+                    <Bluetooth size={19} style={{ color: laserState.status === 'connected' ? '#059669' : '#0284c7' }} />
+                    <div style={{ flex: 1 }}>
+                        Thước Laser Bluetooth (Leica / Bosch)
+                        <div className="sub">
+                            {laserState.status === 'connected'
+                                ? 'Đang kết nối — bắn laser để điền số đo tự động'
+                                : laserBuffered
+                                    ? 'Có số đo laser mới trong bộ đệm'
+                                    : 'Kết nối máy đo khoảng cách BLE'}
+                        </div>
+                    </div>
+                    <div className={`sync-chip ${laserState.status === 'connected' ? 'on' : 'off'}`}>
+                        {laserState.status === 'connected' ? 'BẬT' : 'TẮT'}
+                    </div>
+                </button>
+                <button className="sheet-row" onClick={() => { setShowToolsSheet(false); setShowSummaryModal(true); }}>
+                    <CheckSquare size={19} style={{ color: '#059669' }} />
+                    <div style={{ flex: 1 }}>
+                        Tổng kết khảo sát &amp; Kiểm tra sai số
+                        <div className="sub">Rà soát tường chưa đo, sai lệch khép phòng &amp; diện tích</div>
+                    </div>
+                </button>
+                <button className="sheet-row" onClick={() => { setShowToolsSheet(false); setShowBoqModal(true); }}>
+                    <Calculator size={19} style={{ color: '#d97706' }} />
+                    <div style={{ flex: 1 }}>
+                        Dự toán &amp; Bảng giá (BOQ)
+                        <div className="sub">Thống kê khối lượng sàn, trần, sơn, nội thất &amp; báo giá nhanh</div>
+                    </div>
+                </button>
+                <button className="sheet-row" onClick={() => { setShowToolsSheet(false); setShowStairModal(true); }}>
+                    <Scissors size={19} style={{ color: 'var(--violet)' }} />
+                    <div style={{ flex: 1 }}>
+                        Mặt cắt gầm cầu thang
+                        <div className="sub">Đo độ dốc, chiều cao bậc &amp; đồng bộ tủ gầm thang</div>
+                    </div>
+                </button>
+                {doc.plan.walls.length > 0 && (
+                    <button className="sheet-row" onClick={() => { setShowToolsSheet(false); setShowArrangeModal(true); }}>
+                        <LayoutGrid size={19} style={{ color: '#0284c7' }} />
+                        <div style={{ flex: 1 }}>
+                            Sắp xếp &amp; ghép các cụm phòng
+                            <div className="sub">Dịch chuyển hoặc căn thẳng nhiều cụm phòng trên cùng bản vẽ</div>
+                        </div>
+                    </button>
+                )}
+                {has3DContent && (
+                    <button className="sheet-row" onClick={() => { setShowToolsSheet(false); setShowLayoutModal(true); }}>
+                        <FileSpreadsheet size={19} style={{ color: 'var(--red)' }} />
+                        <div style={{ flex: 1 }}>
+                            Xuất Layout KT (A3/A4/PDF)
+                            <div className="sub">Bản vẽ triển khai kèm kích thước, bảng thống kê &amp; góc 3D</div>
+                        </div>
+                    </button>
+                )}
+            </Sheet>
+
             {/* Room menu */}
             <Sheet open={!!roomMenu} onClose={() => setRoomMenu(null)}
                 title={roomMenu?.name || 'Phòng'}
                 sub={roomMenu ? `${(roomMenu.area / 1e6).toFixed(1)} m² · chu vi ${(roomMenu.perimeter / 1000).toFixed(1)} m (tim tường)` : ''}>
+                <button className="sheet-row" onClick={() => {
+                    const r = roomMenu;
+                    setRoomMenu(null);
+                    setRoom3dTarget(r.id);
+                }}>
+                    <Box size={19} style={{ color: 'var(--ok)' }} />
+                    <div style={{ flex: 1 }}>
+                        Xem góc 3D sơ bộ phòng này
+                        <div className="sub">Xoay 360° tường, cửa &amp; đồ nội thất trong phòng</div>
+                    </div>
+                </button>
+                <button className="sheet-row" onClick={() => {
+                    const r = roomMenu;
+                    setRoomMenu(null);
+                    openElevation(r);
+                }}>
+                    <Frame size={19} style={{ color: 'var(--blue)' }} />
+                    <div style={{ flex: 1 }}>
+                        Dựng mặt đứng các mặt tường
+                        <div className="sub">
+                            {Number.isFinite(roomMenu?.h)
+                                ? `Cao trần ${Math.round(roomMenu.h)}mm`
+                                : 'Sẽ hỏi chiều cao trần một lần'}
+                        </div>
+                    </div>
+                </button>
                 <button className="sheet-row" onClick={() => {
                     const r = roomMenu;
                     setRoomMenu(null);
@@ -1729,32 +1832,6 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                     <div style={{ flex: 1 }}>
                         Chỉnh góc tường xiên (A, B, C…)
                         <div className="sub">Nhập góc độ từng đỉnh cho phòng không vuông hoặc đưa về 90°</div>
-                    </div>
-                </button>
-                <button className="sheet-row" onClick={() => {
-                    const r = roomMenu;
-                    setRoomMenu(null);
-                    setRoom3dTarget(r.id);
-                }}>
-                    <Box size={19} style={{ color: 'var(--ok)' }} />
-                    <div style={{ flex: 1 }}>
-                        Xem góc 3D sơ bộ phòng này
-                        <div className="sub">Xoay 360° tường, cửa & đồ nội thất trong phòng</div>
-                    </div>
-                </button>
-                <button className="sheet-row" onClick={() => {
-                    const r = roomMenu;
-                    setRoomMenu(null);
-                    openElevation(r);
-                }}>
-                    <Frame size={19} style={{ color: 'var(--blue)' }} />
-                    <div style={{ flex: 1 }}>
-                        Dựng mặt đứng các mặt tường
-                        <div className="sub">
-                            {Number.isFinite(roomMenu?.h)
-                                ? `Cao trần ${Math.round(roomMenu.h)}mm`
-                                : 'Sẽ hỏi chiều cao trần một lần'}
-                        </div>
                     </div>
                 </button>
                 <button className="sheet-row" onClick={() => {
@@ -1940,7 +2017,21 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
 
             {/* Draw settings */}
             <Sheet open={showSettings} onClose={() => setShowSettings(false)} title="Thiết lập vẽ">
-                <div style={{ padding: '6px 0 4px', fontSize: 13, fontWeight: 700, color: 'var(--ink-2)' }}>Độ dày tường</div>
+                <div style={{ padding: '6px 0 4px', fontSize: 13, fontWeight: 700, color: 'var(--ink-2)' }}>Mức hiển thị kích thước (DIM)</div>
+                <div className="chip-row">
+                    {[
+                        [0, 'Ẩn'],
+                        [1, 'DIM 1 · Tường'],
+                        [2, 'DIM 2 · Chia cửa'],
+                        [3, 'DIM 3 · Phủ bì'],
+                    ].map(([lv, lbl]) => (
+                        <button key={lv} className={`chip ${dimLevel === lv ? 'on' : ''}`}
+                            onClick={() => setDimLevel(lv)}>
+                            {lbl}
+                        </button>
+                    ))}
+                </div>
+                <div style={{ padding: '8px 0 4px', fontSize: 13, fontWeight: 700, color: 'var(--ink-2)' }}>Độ dày tường</div>
                 <div className="chip-row">
                     {[110, 220].map(t => (
                         <button key={t} className={`chip ${settings.thickness === t ? 'on' : ''}`}
