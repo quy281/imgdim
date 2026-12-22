@@ -1,19 +1,59 @@
-// Kết nối Thước Laser Bluetooth (Web Bluetooth API): Leica DISTO, Bosch GLM C, Mileseey / BLE UART chung.
-// Kèm bộ đệm 30 giây khi chưa mở ô nhập số và bộ giải mã packet thuần để kiểm thử.
+// Kết nối Thước Laser Bluetooth (Web Bluetooth API):
+//   - FNIRSI IR40 / Granwin BLE (RangeFinder 0000ee01 / 0000ee02 notify / 0000ee03 write)
+//   - Leica DISTO, Bosch GLM C, Mileseey / HOTO / Nordic UART / HM-10 / BLE UART chung.
+// Kèm bộ đệm ghép gói >20 byte (MTU), chống dội 500ms, bộ đệm 30 giây và parser thuần để kiểm thử.
+
+const GRANWIN_EE_SERVICE = '0000ee01-0000-1000-8000-00805f9b34fb';
+const GRANWIN_EE_NOTIFY = '0000ee02-0000-1000-8000-00805f9b34fb';
+const GRANWIN_EE_WRITE = '0000ee03-0000-1000-8000-00805f9b34fb';
+const GRANWIN_FF_SERVICE = '0000ff01-0000-1000-8000-00805f9b34fb';
 
 const LEICA_SERVICE = '3ab10100-f831-4395-b29d-570977d5bf94';
 const BOSCH_SERVICE = '00005301-0000-0041-5253-534f46540000';
 const NORDIC_UART_SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const HM10_SERVICE = '0000ffe0-0000-1000-8000-00805f9b34fb';
+const JDY_WRITE_SERVICE = '0000ffe5-0000-1000-8000-00805f9b34fb';
+const FFF0_SERVICE = '0000fff0-0000-1000-8000-00805f9b34fb';
+const ISSC_UART_SERVICE = '49535343-fe7d-4ae5-8fa9-9fafd205e455';
+const JIELI_AE00_SERVICE = '0000ae00-0000-1000-8000-00805f9b34fb';
+const JIELI_AE30_SERVICE = '0000ae30-0000-1000-8000-00805f9b34fb';
+const MIOT_FEE9_SERVICE = '0000fee9-0000-1000-8000-00805f9b34fb';
+const XIAOMI_FE95_SERVICE = '0000fe95-0000-1000-8000-00805f9b34fb';
+
+export const LASER_OPTIONAL_SERVICES = [
+    GRANWIN_EE_SERVICE,
+    GRANWIN_FF_SERVICE,
+    LEICA_SERVICE,
+    BOSCH_SERVICE,
+    NORDIC_UART_SERVICE,
+    HM10_SERVICE,
+    FFF0_SERVICE,
+    JDY_WRITE_SERVICE,
+    ISSC_UART_SERVICE,
+    JIELI_AE00_SERVICE,
+    JIELI_AE30_SERVICE,
+    MIOT_FEE9_SERVICE,
+    XIAOMI_FE95_SERVICE,
+    '00001800-0000-1000-8000-00805f9b34fb',
+    '0000180a-0000-1000-8000-00805f9b34fb',
+];
+
+// Lệnh hỏi thông tin / kích hoạt đồng bộ sau kết nối từ RangeFinder APK: siid=2, piid=7, type=0x0e, val=0
+const GRANWIN_ASK_INFO_CMD = new Uint8Array([0x00, 0x07, 0x02, 0x07, 0x0e, 0x00, 0x00, 0x00, 0x00]);
+const GRANWIN_VAL_BYTES = { 0x01: 1, 0x11: 1, 0x12: 2, 0x14: 4, 0x24: 4, 0x64: 4 };
+const GRANWIN_LINEAR_TYPES = new Set([0, 2, 5, 6, 7]); // Distance, Altimetry, Pythagorean (+/-)
 
 export const LASER_BUFFER_TTL_MS = 30_000;
 
 let activeDevice = null;
 let connectedGatt = null;
+let activeWriteChar = null;
+let lastBleEmit = { mm: 0, ts: 0 };
 let state = {
     status: 'disconnected', // 'disconnected' | 'connecting' | 'connected'
     deviceName: '',
     brand: '',
+    canSync: false,
     error: '',
     lastReading: null, // { mm, metersText, brand, ts }
     logs: [],
@@ -34,10 +74,144 @@ function pushLog(msg) {
 }
 
 /**
+ * Giải mã khung TLV của thước laser FNIRSI IR40 / Granwin BLE (RangeFinder APK).
+ * Cấu trúc: [uint16BE payloadLen][siid, piid, type, value...]...
+ * - type 0x01/0x11 = 1B, 0x12 = 2B, 0x14/0x24/0x64 = 4B int32BE
+ * - siid=2, piid=1: loại phép đo (0=Khoảng cách, 1=Góc, 2=Cao góc, 3=Diện tích, 4=Thể tích, 5/6/7=Pythagore)
+ * - siid=2, piid=5: giá trị đo chính (đơn vị thô là mm; app APK chia 1000 để ra m)
+ * Trả về null nếu KHÔNG phải khung Granwin hợp lệ; trả về object kết quả nếu đúng định dạng Granwin.
+ */
+export function parseGranwinPacket(input) {
+    if (!input) return null;
+    const bytes = input instanceof DataView
+        ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+        : input instanceof Uint8Array
+            ? input
+            : new Uint8Array(input);
+    if (bytes.length < 6) return null;
+
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const payloadLen = dv.getUint16(0, false);
+    if (payloadLen < 4 || 2 + payloadLen !== bytes.length) return null;
+
+    let pos = 2;
+    const records = [];
+    while (pos < bytes.length) {
+        if (pos + 3 > bytes.length) return null;
+        const siid = bytes[pos++];
+        const piid = bytes[pos++];
+        const type = bytes[pos++];
+        const valSize = GRANWIN_VAL_BYTES[type];
+        if (!valSize || pos + valSize > bytes.length || siid < 1 || siid > 32 || piid < 1 || piid > 64) {
+            return null;
+        }
+        let val = 0;
+        if (valSize === 1) val = bytes[pos];
+        else if (valSize === 2) val = dv.getUint16(pos, false);
+        else val = dv.getInt32(pos, false);
+        pos += valSize;
+        records.push({ siid, piid, type, val });
+    }
+    if (!records.length) return null;
+
+    let measureType = 0;
+    let hasMeasureType = false;
+    let mainMm = null;
+    let liveMm = null;
+
+    for (const r of records) {
+        if (r.siid !== 2) continue;
+        if (r.piid === 1) {
+            measureType = r.val;
+            hasMeasureType = true;
+        } else if (r.piid === 5) {
+            mainMm = r.val;
+        } else if (r.piid === 9) {
+            liveMm = r.val;
+        }
+    }
+
+    if (mainMm !== null && mainMm > 0) {
+        const isLinear = !hasMeasureType || GRANWIN_LINEAR_TYPES.has(measureType);
+        if (isLinear && mainMm >= 20 && mainMm <= 200000) {
+            return { mm: Math.round(mainMm), brand: 'FNIRSI IR40', measureType, records };
+        }
+        return { control: true, brand: 'FNIRSI IR40', measureType, liveMm, records };
+    }
+    return { control: true, brand: 'FNIRSI IR40', measureType, liveMm, records };
+}
+
+/**
+ * Bộ ghép gói BLE cho trường hợp 1 khung FNIRSI IR40 (>20 byte MTU) bị chia thành nhiều chunk.
+ */
+export function createLaserStreamParser(hintBrand = '') {
+    let rxBuf = new Uint8Array(0);
+    let rxAt = 0;
+
+    return function pushChunk(input, now = Date.now()) {
+        if (!input) return { reading: null, control: null };
+        const chunk = input instanceof DataView
+            ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+            : input instanceof Uint8Array
+                ? input
+                : new Uint8Array(input);
+        if (!chunk.length) return { reading: null, control: null };
+
+        if (rxBuf.length && now - rxAt > 800) {
+            rxBuf = new Uint8Array(0);
+        }
+
+        const merged = new Uint8Array(rxBuf.length + chunk.length);
+        merged.set(rxBuf, 0);
+        merged.set(chunk, rxBuf.length);
+
+        // Kiểm tra xem có phải khung Granwin bắt đầu bằng [uint16BE payloadLen] chưa đủ byte (<= 256 byte)
+        if (merged.length >= 5) {
+            const pLen = (merged[0] << 8) | merged[1];
+            const firstSiid = merged[2];
+            const firstPiid = merged[3];
+            const firstType = merged[4];
+            const looksGranwinHeader = pLen >= 4 && pLen <= 240
+                && firstSiid >= 1 && firstSiid <= 16
+                && firstPiid >= 1 && firstPiid <= 32
+                && !!GRANWIN_VAL_BYTES[firstType];
+
+            if (looksGranwinHeader) {
+                const expectedTotal = 2 + pLen;
+                if (merged.length < expectedTotal) {
+                    rxBuf = merged;
+                    rxAt = now;
+                    return { reading: null, control: null, buffering: true };
+                }
+                const frame = merged.slice(0, expectedTotal);
+                rxBuf = merged.slice(expectedTotal);
+                rxAt = now;
+                const gw = parseGranwinPacket(frame);
+                if (gw) {
+                    if (gw.control) return { reading: null, control: gw };
+                    return { reading: { mm: gw.mm, brand: gw.brand }, control: null };
+                }
+            }
+        }
+
+        rxBuf = new Uint8Array(0);
+        const directGw = parseGranwinPacket(chunk);
+        if (directGw) {
+            if (directGw.control) return { reading: null, control: directGw };
+            return { reading: { mm: directGw.mm, brand: directGw.brand }, control: null };
+        }
+
+        const parsed = parseLaserPacket(chunk, hintBrand);
+        return { reading: parsed, control: null };
+    };
+}
+
+/**
  * Chuyển đổi gói byte từ thước laser BLE thành số đo (mm).
  * Hỗ trợ:
  *  - Bosch GLM C frame ([0xC0, 0x55, ...] — float32LE mét tại byte 7)
- *  - Leica DISTO / IEEE-754 float32LE 4 byte (mét: 0.05 .. 120 m)
+ *  - FNIRSI IR40 / Granwin BLE TLV ([uint16BE len, siid, piid, type, value...])
+ *  - Leica DISTO / IEEE-754 float32LE 4 byte (mét: 0.03 .. 150 m)
  *  - Chuỗi ASCII ("3.452m", "3452mm", "D=2.850")
  */
 export function parseLaserPacket(input, hintBrand = '') {
@@ -59,7 +233,13 @@ export function parseLaserPacket(input, hintBrand = '') {
         }
     }
 
-    // 2. Leica DISTO / binary Float32LE (4 bytes = meters)
+    // 2. FNIRSI IR40 / Granwin BLE TLV binary frame (RangeFinder APK)
+    const granwin = parseGranwinPacket(bytes);
+    if (granwin) {
+        return granwin.control ? null : { mm: granwin.mm, brand: granwin.brand };
+    }
+
+    // 3. Leica DISTO / binary Float32LE (4 bytes = meters)
     if (bytes.length === 4 || (hintBrand === 'leica' && bytes.length >= 4)) {
         const meters = dv.getFloat32(0, true);
         if (Number.isFinite(meters) && meters >= 0.03 && meters <= 150) {
@@ -67,7 +247,7 @@ export function parseLaserPacket(input, hintBrand = '') {
         }
     }
 
-    // 3. ASCII text protocol (Mileseey / Nordic UART / BLE module)
+    // 4. ASCII text protocol (Mileseey / Nordic UART / BLE module)
     let text = '';
     for (let i = 0; i < bytes.length; i++) {
         const ch = bytes[i];
@@ -155,9 +335,41 @@ function toHex(dv) {
 
 function inferBrand(name = '', uuid = '') {
     const s = `${name} ${uuid}`.toLowerCase();
+    if (s.includes('ee01') || s.includes('ee02') || s.includes('ee03') || s.includes('fnirsi') || s.includes('ir40') || s.includes('40mpro')) return 'fnirsi';
     if (s.includes('disto') || s.includes('leica') || s.includes('3ab10100')) return 'leica';
     if (s.includes('glm') || s.includes('bosch') || s.includes('5301')) return 'bosch';
     return 'generic';
+}
+
+async function writeCharacteristicBytes(ch, bytes) {
+    if (!ch) return false;
+    if (ch.properties?.write && typeof ch.writeValueWithResponse === 'function') {
+        await ch.writeValueWithResponse(bytes);
+        return true;
+    }
+    if (ch.properties?.writeWithoutResponse && typeof ch.writeValueWithoutResponse === 'function') {
+        await ch.writeValueWithoutResponse(bytes);
+        return true;
+    }
+    if (typeof ch.writeValue === 'function') {
+        await ch.writeValue(bytes);
+        return true;
+    }
+    return false;
+}
+
+export async function syncBluetoothLaserHandshake() {
+    if (!activeWriteChar) return false;
+    try {
+        await writeCharacteristicBytes(activeWriteChar, GRANWIN_ASK_INFO_CMD);
+        pushLog(`Đã gửi lệnh đồng bộ [${[...GRANWIN_ASK_INFO_CMD].map(b => b.toString(16).padStart(2, '0')).join(' ')}]`);
+        emit();
+        return true;
+    } catch (err) {
+        pushLog(`Không gửi được lệnh đồng bộ: ${err?.message || err}`);
+        emit();
+        return false;
+    }
 }
 
 export async function disconnectBluetoothLaser() {
@@ -166,7 +378,10 @@ export async function disconnectBluetoothLaser() {
     } catch { /* ignore */ }
     activeDevice = null;
     connectedGatt = null;
+    activeWriteChar = null;
+    lastBleEmit = { mm: 0, ts: 0 };
     state.status = 'disconnected';
+    state.canSync = false;
     pushLog('Đã ngắt kết nối thước laser');
     emit();
 }
@@ -182,41 +397,96 @@ export async function connectBluetoothLaser() {
 
     state.status = 'connecting';
     state.error = '';
+    activeWriteChar = null;
+    state.canSync = false;
+    lastBleEmit = { mm: 0, ts: 0 };
     pushLog('Đang tìm thiết bị thước laser Bluetooth…');
     emit();
 
     try {
         const device = await navigator.bluetooth.requestDevice({
             acceptAllDevices: true,
-            optionalServices: [LEICA_SERVICE, BOSCH_SERVICE, NORDIC_UART_SERVICE, HM10_SERVICE],
+            optionalServices: LASER_OPTIONAL_SERVICES,
         });
         activeDevice = device;
         device.addEventListener('gattserverdisconnected', () => {
+            activeWriteChar = null;
             state.status = 'disconnected';
+            state.canSync = false;
             pushLog(`Mất kết nối tới ${device.name || 'thiết bị'}`);
             emit();
         });
 
         const server = await device.gatt.connect();
         connectedGatt = server;
-        const services = await server.getPrimaryServices();
+
+        let services = [];
+        try {
+            services = await server.getPrimaryServices();
+        } catch {
+            services = [];
+        }
+        // Fallback thăm dò từng UUID trong trường hợp trình duyệt Android lọc bớt getPrimaryServices()
+        if (!services.length) {
+            for (const uuid of LASER_OPTIONAL_SERVICES) {
+                try {
+                    const s = await server.getPrimaryService(uuid);
+                    if (s) services.push(s);
+                } catch { /* service not present */ }
+            }
+        }
+
         let notifyCount = 0;
+        let hasGranwin = false;
 
         for (const svc of services) {
-            const chars = await svc.getCharacteristics();
+            const svcUuid = (svc.uuid || '').toLowerCase();
+            if (svcUuid.includes('ee01')) hasGranwin = true;
+
+            let chars = [];
+            try {
+                chars = await svc.getCharacteristics();
+            } catch {
+                continue;
+            }
+            const capSummary = chars.map(c => {
+                const flags = [
+                    c.properties?.notify ? 'N' : '',
+                    c.properties?.indicate ? 'I' : '',
+                    c.properties?.write ? 'W' : '',
+                    c.properties?.writeWithoutResponse ? 'Wnr' : '',
+                ].filter(Boolean).join('/');
+                return `${(c.uuid || '').slice(4, 8)}:${flags || '?'}`;
+            }).join(', ');
+            pushLog(`Service ${svcUuid.slice(4, 8)}: [${capSummary}]`);
+
             for (const ch of chars) {
+                const chUuid = (ch.uuid || '').toLowerCase();
+                if (svcUuid.includes('ee01') && (chUuid.includes('ee03') || ch.properties?.write || ch.properties?.writeWithoutResponse)) {
+                    activeWriteChar = ch;
+                }
                 if (!ch.properties.notify && !ch.properties.indicate) continue;
                 try {
                     await ch.startNotifications();
-                    const hint = inferBrand(device.name, svc.uuid);
+                    const hint = inferBrand(device.name, `${svc.uuid} ${ch.uuid}`);
+                    const stream = createLaserStreamParser(hint);
                     ch.addEventListener('characteristicvaluechanged', (ev) => {
                         const dv = ev.target?.value;
                         if (!dv) return;
-                        const parsed = parseLaserPacket(dv, hint);
-                        if (parsed) {
-                            recordIncomingReading(parsed.mm, parsed.brand, toHex(dv));
+                        const { reading, control, buffering } = stream(dv);
+                        if (buffering) return;
+                        if (reading) {
+                            // Chống dội 550ms giống RangeFinder APK (tránh nhảy 2 tường liên tiếp khi firmware gửi đúp gói 2.5)
+                            const now = Date.now();
+                            if (reading.mm === lastBleEmit.mm && now - lastBleEmit.ts < 550) return;
+                            lastBleEmit = { mm: reading.mm, ts: now };
+                            recordIncomingReading(reading.mm, reading.brand, toHex(dv));
+                        } else if (control) {
+                            const info = control.records.map(r => `${r.siid}.${r.piid}=${r.val}`).join(' ');
+                            pushLog(`Trạng thái ${control.brand} [${info}]`);
+                            emit();
                         } else {
-                            pushLog(`Packet lạ [${toHex(dv)}] (${svc.uuid.slice(0, 8)})`);
+                            pushLog(`Packet lạ [${toHex(dv)}] (${svc.uuid.slice(4, 8)}/${chUuid.slice(4, 8)})`);
                             emit();
                         }
                     });
@@ -227,13 +497,28 @@ export async function connectBluetoothLaser() {
 
         state.status = 'connected';
         state.deviceName = device.name || 'Thước Laser BLE';
-        state.brand = services.some(s => s.uuid.includes('3ab10100'))
-            ? 'Leica DISTO'
-            : services.some(s => s.uuid.includes('5301'))
-                ? 'Bosch GLM'
-                : (device.name || 'Laser BLE');
-        pushLog(`Đã kết nối ${state.deviceName} (${notifyCount} kênh đo)`);
+        state.canSync = !!activeWriteChar;
+        state.brand = hasGranwin
+            ? 'FNIRSI IR40'
+            : services.some(s => s.uuid.includes('3ab10100'))
+                ? 'Leica DISTO'
+                : services.some(s => s.uuid.includes('5301'))
+                    ? 'Bosch GLM'
+                    : (device.name || 'Laser BLE');
+        pushLog(`Đã kết nối ${state.deviceName} (${notifyCount} kênh đo${activeWriteChar ? ' · có EE03' : ''})`);
+        if (notifyCount === 0) {
+            state.error = 'Kết nối được BLE nhưng chưa mở được kênh Notify — kiểm tra UUID thiết bị hoặc bấm Kết nối lại.';
+        }
         emit();
+
+        // Gửi lệnh hỏi thông số như RangeFinder APK sau khi mở Notify ee02
+        if (activeWriteChar) {
+            setTimeout(() => {
+                if (state.status === 'connected' && activeWriteChar) {
+                    syncBluetoothLaserHandshake();
+                }
+            }, 300);
+        }
         return state;
     } catch (err) {
         state.status = 'disconnected';

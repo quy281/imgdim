@@ -7,6 +7,7 @@ import {
     subscribeLaser,
     connectBluetoothLaser,
     disconnectBluetoothLaser,
+    syncBluetoothLaserHandshake,
     emitSimulatedLaserReading,
     isWebBluetoothSupported,
     getBufferedLaserReading,
@@ -53,7 +54,7 @@ export function LaserMeterModal({ open, onClose }) {
                     <Bluetooth size={20} color="#0284c7" />
                     <div style={{ flex: 1 }}>
                         <div className="sheet-title">Thước Laser Bluetooth</div>
-                        <div className="sheet-sub">Hỗ trợ Leica DISTO, Bosch GLM C, Mileseey BLE · Bộ đệm 30 giây</div>
+                        <div className="sheet-sub">Hỗ trợ FNIRSI IR40, Leica DISTO, Bosch GLM, Mileseey BLE · Bộ đệm 30 giây</div>
                     </div>
                     <button className="icon-btn" onClick={onClose}><X size={18} /></button>
                 </div>
@@ -86,9 +87,16 @@ export function LaserMeterModal({ open, onClose }) {
                                 <Bluetooth size={15} /> {supported ? 'Kết nối Thước Laser' : 'Thử kết nối BLE'}
                             </button>
                         ) : (
-                            <button className="btn" style={{ flex: 1 }} onClick={disconnectBluetoothLaser}>
-                                Ngắt kết nối
-                            </button>
+                            <>
+                                {st.canSync && (
+                                    <button className="btn" onClick={syncBluetoothLaserHandshake}>
+                                        Đồng bộ lại
+                                    </button>
+                                )}
+                                <button className="btn" style={{ flex: 1 }} onClick={disconnectBluetoothLaser}>
+                                    Ngắt kết nối
+                                </button>
+                            </>
                         )}
                     </div>
                 </div>

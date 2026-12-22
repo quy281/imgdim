@@ -33,6 +33,9 @@ import {
 import { recomputeRooms, buildAutoCeilingLights, newPlanDoc } from '../src/lib/planModel.js';
 import {
     parseLaserPacket,
+    parseGranwinPacket,
+    createLaserStreamParser,
+    LASER_OPTIONAL_SERVICES,
     emitSimulatedLaserReading,
     getBufferedLaserReading,
     consumeBufferedLaserReading,
@@ -400,6 +403,46 @@ test('wallOutwardNormal huong ra ngoai khuyet U o phong lom khong bi dao nguoc v
     // wu5 (đỉnh hốc U) phải hướng XUỐNG (ny = +1, vào hốc U)
     const nTopNotch = wallOutwardNormal(uPlan, uPlan.walls.find(w => w.id === 'wu5'));
     assert.equal(Math.round(nTopNotch.ny), 1);
+});
+
+test('FNIRSI IR40 / RangeFinder Granwin BLE: giai ma goi TLV don, ghep chunk >20B MTU va loc goi dieu khien', () => {
+    assert.ok(
+        LASER_OPTIONAL_SERVICES.includes('0000ee01-0000-1000-8000-00805f9b34fb'),
+        'Phai khai bao UUID dich vu Granwin 0000ee01 trong optionalServices cho Web Bluetooth',
+    );
+
+    // 1. Khung chuan Distance = 3456 mm (3.456 m): payloadLen=14, [2.1 type=0x14 val=0], [2.5 type=0x14 val=3456]
+    const hexToBytes = (h) => Uint8Array.from(h.match(/.{2}/g).map(x => parseInt(x, 16)));
+    const distPkt = hexToBytes('000e0201140000000002051400000d80');
+    const rDist = parseLaserPacket(distPkt, 'fnirsi');
+    assert.equal(rDist?.mm, 3456);
+    assert.equal(rDist?.brand, 'FNIRSI IR40');
+
+    // 2. Khung da ban ghi >20 byte MTU (Pythagorean mode=5, leg1=1500, leg2=2000, result=2850 mm) -> 2 + 4*7 = 30 bytes
+    const longHex = '001c'
+        + '02011400000005' // measureType = 5 (Pythagorean)
+        + '020214000005dc' // 1500
+        + '020314000007d0' // 2000
+        + '02051400000b22'; // 2850 mm
+    const fullLong = hexToBytes(longHex);
+    assert.equal(fullLong.length, 30);
+    const stream = createLaserStreamParser('fnirsi');
+    const part1 = stream(fullLong.slice(0, 20), 1000);
+    assert.equal(part1.buffering, true);
+    assert.equal(part1.reading, null);
+    const part2 = stream(fullLong.slice(20), 1050);
+    assert.equal(part2.reading?.mm, 2850);
+    assert.equal(part2.reading?.brand, 'FNIRSI IR40');
+
+    // 3. Goi dien tich (measureType=3) hoac goi config (2.6 unit) khong duoc roi vao ASCII fallback doan bay
+    const areaPkt = hexToBytes('000e0201140000000302051400003435'); // co byte ASCII '4''5' ben trong nhung mode=3 (m2)
+    assert.equal(parseLaserPacket(areaPkt), null);
+    const gwArea = parseGranwinPacket(areaPkt);
+    assert.equal(gwArea?.control, true);
+
+    const cfgPkt = hexToBytes('000402060100'); // siid=2, piid=6 (unit=m)
+    assert.equal(parseLaserPacket(cfgPkt), null);
+    assert.equal(parseGranwinPacket(cfgPkt)?.control, true);
 });
 
 console.log(`\n===== FIELD SURVEY PRO TEST: ${passed} pass, 0 fail =====`);

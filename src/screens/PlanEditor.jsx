@@ -1728,7 +1728,7 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                 <button className="sheet-row" onClick={() => { setShowToolsSheet(false); setShowLaserModal(true); }}>
                     <Bluetooth size={19} style={{ color: laserState.status === 'connected' ? '#059669' : '#0284c7' }} />
                     <div style={{ flex: 1 }}>
-                        Thước Laser Bluetooth (Leica / Bosch)
+                        Thước Laser Bluetooth (FNIRSI IR40 / Leica / Bosch)
                         <div className="sub">
                             {laserState.status === 'connected'
                                 ? 'Đang kết nối — bắn laser để điền số đo tự động'
