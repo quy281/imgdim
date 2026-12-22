@@ -10,6 +10,7 @@ import TextSheet from '../ui/TextSheet';
 import Confirm from '../ui/Confirm';
 import ServiceBanner from '../ui/ServiceBanner';
 import ExperiencePreview from '../ui/ExperiencePreview';
+import { LaserConnectQuickCard, LaserMeterModal } from '../plan/PlanToolsModals';
 import { toast } from '../ui/Toast';
 import * as pb from '../lib/pb';
 import {
@@ -37,6 +38,7 @@ export default function ProjectsScreen({
     const [menuFor, setMenuFor] = useState(null);
     const [teamPickerFor, setTeamPickerFor] = useState(null); // project object
     const [showSettings, setShowSettings] = useState(false);
+    const [showLaserModal, setShowLaserModal] = useState(false);
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [loggingIn, setLoggingIn] = useState(false);
@@ -328,8 +330,10 @@ export default function ProjectsScreen({
             </Sheet>
 
             {/* Cài đặt / tài khoản */}
-            <Sheet open={showSettings} onClose={() => setShowSettings(false)} title="Đồng bộ & tài khoản"
-                sub="Dữ liệu lưu trên máy, tự đồng bộ lên cloud khi đăng nhập.">
+            <Sheet open={showSettings} onClose={() => setShowSettings(false)} title="Cài đặt · Laser & Đồng bộ"
+                sub="Kết nối thước laser và đồng bộ dữ liệu cloud.">
+                <div style={{ padding: '0 0 4px', fontSize: 13, fontWeight: 700, color: 'var(--ink-2)' }}>Thước Laser Bluetooth</div>
+                <LaserConnectQuickCard compact onOpenDetail={() => { setShowSettings(false); setShowLaserModal(true); }} />
                 {logged ? (
                     <>
                         <div className="sheet-row" style={{ borderBottom: '1px solid var(--line)' }}>
@@ -576,6 +580,7 @@ export default function ProjectsScreen({
                 </div>
             </Sheet>
 
+            <LaserMeterModal open={showLaserModal} onClose={() => setShowLaserModal(false)} />
             <TextSheet cfg={textSheet} onClose={() => setTextSheet(null)} />
             <Confirm cfg={confirm} onClose={() => setConfirm(null)} />
         </div>

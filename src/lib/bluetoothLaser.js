@@ -48,9 +48,14 @@ export const LASER_BUFFER_TTL_MS = 30_000;
 let activeDevice = null;
 let connectedGatt = null;
 let activeWriteChar = null;
-let lastBleEmit = { mm: 0, ts: 0 };
+let manualDisconnect = false;
+let reconnectTimer = null;
+let gattOpAbort = null;
+let gattWriteChain = Promise.resolve();
+let hasReceivedDevicePacket = false;
+let lastBleEmit = { hex: '', mm: 0, ts: 0 };
 let state = {
-    status: 'disconnected', // 'disconnected' | 'connecting' | 'connected'
+    status: 'disconnected', // 'disconnected' | 'connecting' | 'reconnecting' | 'connected'
     deviceName: '',
     brand: '',
     canSync: false,
@@ -71,6 +76,15 @@ function emit() {
 function pushLog(msg) {
     const t = new Date().toLocaleTimeString('vi-VN', { hour12: false });
     state.logs = [{ id: `${Date.now()}_${Math.random()}`, time: t, msg }, ...state.logs].slice(0, 40);
+}
+
+function getGranwinValSize(type) {
+    if (GRANWIN_VAL_BYTES[type]) return GRANWIN_VAL_BYTES[type];
+    if (type <= 0x6f) {
+        const low = type & 0x0f;
+        if (low === 1 || low === 2 || low === 4) return low;
+    }
+    return 0;
 }
 
 /**
@@ -101,7 +115,7 @@ export function parseGranwinPacket(input) {
         const siid = bytes[pos++];
         const piid = bytes[pos++];
         const type = bytes[pos++];
-        const valSize = GRANWIN_VAL_BYTES[type];
+        const valSize = getGranwinValSize(type);
         if (!valSize || pos + valSize > bytes.length || siid < 1 || siid > 32 || piid < 1 || piid > 64) {
             return null;
         }
@@ -142,68 +156,132 @@ export function parseGranwinPacket(input) {
 }
 
 /**
- * Bộ ghép gói BLE cho trường hợp 1 khung FNIRSI IR40 (>20 byte MTU) bị chia thành nhiều chunk.
+ * Bộ ghép gói BLE cho trường hợp:
+ *  - 1 khung FNIRSI IR40 (>20 byte MTU) bị chia thành nhiều chunk
+ *  - Hoặc nhiều khung dính liền nhau trong 1 notification (MTU >= 64 byte)
  */
 export function createLaserStreamParser(hintBrand = '') {
     let rxBuf = new Uint8Array(0);
     let rxAt = 0;
 
     return function pushChunk(input, now = Date.now()) {
-        if (!input) return { reading: null, control: null };
+        if (!input) return { reading: null, control: null, readings: [], controls: [] };
         const chunk = input instanceof DataView
             ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
             : input instanceof Uint8Array
                 ? input
                 : new Uint8Array(input);
-        if (!chunk.length) return { reading: null, control: null };
+        if (!chunk.length) return { reading: null, control: null, readings: [], controls: [] };
 
         if (rxBuf.length && now - rxAt > 800) {
             rxBuf = new Uint8Array(0);
         }
 
-        const merged = new Uint8Array(rxBuf.length + chunk.length);
-        merged.set(rxBuf, 0);
-        merged.set(chunk, rxBuf.length);
+        let buf = new Uint8Array(rxBuf.length + chunk.length);
+        buf.set(rxBuf, 0);
+        buf.set(chunk, rxBuf.length);
 
-        // Kiểm tra xem có phải khung Granwin bắt đầu bằng [uint16BE payloadLen] chưa đủ byte (<= 256 byte)
-        if (merged.length >= 5) {
-            const pLen = (merged[0] << 8) | merged[1];
-            const firstSiid = merged[2];
-            const firstPiid = merged[3];
-            const firstType = merged[4];
+        const readings = [];
+        const controls = [];
+        let buffering = false;
+
+        while (buf.length >= 5) {
+            const pLen = (buf[0] << 8) | buf[1];
+            const firstSiid = buf[2];
+            const firstPiid = buf[3];
+            const firstType = buf[4];
             const looksGranwinHeader = pLen >= 4 && pLen <= 240
                 && firstSiid >= 1 && firstSiid <= 16
                 && firstPiid >= 1 && firstPiid <= 32
-                && !!GRANWIN_VAL_BYTES[firstType];
+                && getGranwinValSize(firstType) > 0;
 
-            if (looksGranwinHeader) {
-                const expectedTotal = 2 + pLen;
-                if (merged.length < expectedTotal) {
-                    rxBuf = merged;
-                    rxAt = now;
-                    return { reading: null, control: null, buffering: true };
-                }
-                const frame = merged.slice(0, expectedTotal);
-                rxBuf = merged.slice(expectedTotal);
+            if (!looksGranwinHeader) break;
+
+            const expectedTotal = 2 + pLen;
+            if (buf.length < expectedTotal) {
+                rxBuf = buf;
                 rxAt = now;
-                const gw = parseGranwinPacket(frame);
-                if (gw) {
-                    if (gw.control) return { reading: null, control: gw };
-                    return { reading: { mm: gw.mm, brand: gw.brand }, control: null };
-                }
+                buffering = true;
+                break;
             }
+
+            const frame = buf.slice(0, expectedTotal);
+            const gw = parseGranwinPacket(frame);
+            if (!gw) break;
+
+            buf = buf.slice(expectedTotal);
+            rxBuf = buf;
+            rxAt = now;
+            if (gw.control) controls.push(gw);
+            else readings.push({ mm: gw.mm, brand: gw.brand });
+        }
+
+        if (!buffering && (readings.length || controls.length)) {
+            if (buf.length > 0 && buf.length < 5) {
+                rxBuf = buf;
+                rxAt = now;
+            } else {
+                rxBuf = new Uint8Array(0);
+            }
+            return {
+                reading: readings[readings.length - 1] || null,
+                control: controls[controls.length - 1] || null,
+                readings,
+                controls,
+                buffering: false,
+            };
+        }
+
+        if (buffering) {
+            return {
+                reading: readings[readings.length - 1] || null,
+                control: controls[controls.length - 1] || null,
+                readings,
+                controls,
+                buffering: true,
+            };
         }
 
         rxBuf = new Uint8Array(0);
         const directGw = parseGranwinPacket(chunk);
         if (directGw) {
-            if (directGw.control) return { reading: null, control: directGw };
-            return { reading: { mm: directGw.mm, brand: directGw.brand }, control: null };
+            if (directGw.control) {
+                return { reading: null, control: directGw, readings: [], controls: [directGw], buffering: false };
+            }
+            const r = { mm: directGw.mm, brand: directGw.brand };
+            return { reading: r, control: null, readings: [r], controls: [], buffering: false };
         }
 
         const parsed = parseLaserPacket(chunk, hintBrand);
-        return { reading: parsed, control: null };
+        return {
+            reading: parsed,
+            control: null,
+            readings: parsed ? [parsed] : [],
+            controls: [],
+            buffering: false,
+        };
     };
+}
+
+/**
+ * Tách số đo mm từ chuỗi copy trên điện thoại / máy tính ("3.452m", "3452mm", "3,45", "2850").
+ */
+export function parseLaserClipboardText(text) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return null;
+    const mmExplicit = trimmed.match(/(\d+(?:[.,]\d+)?)\s*mm\b/i);
+    if (mmExplicit) {
+        const val = parseFloat(mmExplicit[1].replace(',', '.'));
+        if (Number.isFinite(val) && val >= 20 && val <= 200000) return Math.round(val);
+    }
+    const numMatch = trimmed.match(/(\d+(?:[.,]\d+)?)/);
+    if (!numMatch) return null;
+    const rawStr = numMatch[1].replace(',', '.');
+    const val = parseFloat(rawStr);
+    if (!Number.isFinite(val) || val <= 0) return null;
+    const hasDot = rawStr.includes('.');
+    const mm = (hasDot || val <= 120) ? Math.round(val * 1000) : Math.round(val);
+    return (mm >= 20 && mm <= 200000) ? mm : null;
 }
 
 /**
@@ -283,6 +361,22 @@ export function isWebBluetoothSupported() {
     return typeof navigator !== 'undefined' && !!navigator.bluetooth && typeof navigator.bluetooth.requestDevice === 'function';
 }
 
+export function isIOSDevice() {
+    if (typeof navigator === 'undefined') return false;
+    const ua = navigator.userAgent || '';
+    return /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+}
+
+export function getLaserEnvironmentInfo() {
+    const supported = isWebBluetoothSupported();
+    const ios = isIOSDevice();
+    return {
+        supported,
+        ios,
+        needsBluefy: ios && !supported,
+    };
+}
+
 export function subscribeLaser(listener) {
     listeners.add(listener);
     listener({ ...state, logs: [...state.logs] });
@@ -341,21 +435,44 @@ function inferBrand(name = '', uuid = '') {
     return 'generic';
 }
 
+function clearReconnectTimer() {
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+}
+
+function sleep(ms) {
+    return new Promise(r => setTimeout(r, ms));
+}
+
+function enqueueGattOp(fn) {
+    const next = gattWriteChain.then(fn, fn);
+    gattWriteChain = next.catch(() => {});
+    return next;
+}
+
 async function writeCharacteristicBytes(ch, bytes) {
     if (!ch) return false;
-    if (ch.properties?.write && typeof ch.writeValueWithResponse === 'function') {
-        await ch.writeValueWithResponse(bytes);
-        return true;
-    }
-    if (ch.properties?.writeWithoutResponse && typeof ch.writeValueWithoutResponse === 'function') {
-        await ch.writeValueWithoutResponse(bytes);
-        return true;
-    }
-    if (typeof ch.writeValue === 'function') {
-        await ch.writeValue(bytes);
-        return true;
-    }
-    return false;
+    return enqueueGattOp(async () => {
+        if (ch.properties?.write && typeof ch.writeValueWithResponse === 'function') {
+            try {
+                await ch.writeValueWithResponse(bytes);
+                return true;
+            } catch { /* fall through to writeWithoutResponse / writeValue */ }
+        }
+        if (ch.properties?.writeWithoutResponse && typeof ch.writeValueWithoutResponse === 'function') {
+            try {
+                await ch.writeValueWithoutResponse(bytes);
+                return true;
+            } catch { /* fall through */ }
+        }
+        if (typeof ch.writeValue === 'function') {
+            await ch.writeValue(bytes);
+            return true;
+        }
+        return false;
+    });
 }
 
 export async function syncBluetoothLaserHandshake() {
@@ -372,34 +489,255 @@ export async function syncBluetoothLaserHandshake() {
     }
 }
 
+function servicePriority(uuid = '') {
+    const u = uuid.toLowerCase();
+    if (u.includes('ee01')) return 0;
+    if (u.includes('3ab10100')) return 1;
+    if (u.includes('5301')) return 2;
+    if (u.includes('6e400001')) return 3;
+    if (u.includes('ffe0')) return 4;
+    if (u.includes('fff0')) return 5;
+    if (u.includes('1800') || u.includes('180a')) return 99;
+    return 10;
+}
+
+async function bindGattDevice(device) {
+    if (gattOpAbort) {
+        try { gattOpAbort.abort(); } catch { /* ignore */ }
+    }
+    gattOpAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const signal = gattOpAbort?.signal;
+
+    activeWriteChar = null;
+    hasReceivedDevicePacket = false;
+
+    const server = await device.gatt.connect();
+    connectedGatt = server;
+
+    let services = [];
+    try {
+        services = await server.getPrimaryServices();
+    } catch {
+        services = [];
+    }
+    if (!services.length) {
+        for (const uuid of LASER_OPTIONAL_SERVICES) {
+            try {
+                const s = await server.getPrimaryService(uuid);
+                if (s) services.push(s);
+            } catch { /* service not present */ }
+        }
+    }
+
+    services = [...services].sort((a, b) => servicePriority(a.uuid) - servicePriority(b.uuid));
+
+    let notifyCount = 0;
+    let hasGranwin = false;
+
+    for (const svc of services) {
+        const svcUuid = (svc.uuid || '').toLowerCase();
+        // Bỏ qua 1800/180a nếu đã tìm thấy kênh đo thực sự để tránh treo GATT trên chip BLE giá rẻ
+        if ((svcUuid.includes('00001800') || svcUuid.includes('0000180a')) && notifyCount > 0) {
+            continue;
+        }
+        if (svcUuid.includes('ee01')) hasGranwin = true;
+
+        let chars = [];
+        try {
+            chars = await svc.getCharacteristics();
+        } catch {
+            continue;
+        }
+        const capSummary = chars.map(c => {
+            const flags = [
+                c.properties?.notify ? 'N' : '',
+                c.properties?.indicate ? 'I' : '',
+                c.properties?.write ? 'W' : '',
+                c.properties?.writeWithoutResponse ? 'Wnr' : '',
+            ].filter(Boolean).join('/');
+            return `${(c.uuid || '').slice(4, 8)}:${flags || '?'}`;
+        }).join(', ');
+        pushLog(`Service ${svcUuid.slice(4, 8)}: [${capSummary}]`);
+
+        // Ưu tiên ee02 notify trước ee03 write
+        const sortedChars = [...chars].sort((a, b) => {
+            const ua = (a.uuid || '').toLowerCase(), ub = (b.uuid || '').toLowerCase();
+            if (ua.includes('ee02') && !ub.includes('ee02')) return -1;
+            if (!ua.includes('ee02') && ub.includes('ee02')) return 1;
+            return 0;
+        });
+
+        for (const ch of sortedChars) {
+            const chUuid = (ch.uuid || '').toLowerCase();
+            if (svcUuid.includes('ee01') && (chUuid.includes('ee03') || (!activeWriteChar && (ch.properties?.write || ch.properties?.writeWithoutResponse)))) {
+                activeWriteChar = ch;
+            }
+            if (!ch.properties?.notify && !ch.properties?.indicate) continue;
+
+            // Thử startNotifications tối đa 2 lần phòng GATT bận trên Android
+            let subscribed = false;
+            for (let attempt = 0; attempt < 2 && !subscribed; attempt++) {
+                try {
+                    if (attempt > 0) await sleep(180);
+                    await ch.startNotifications();
+                    subscribed = true;
+                } catch { /* retry once */ }
+            }
+            if (!subscribed) continue;
+
+            const hint = inferBrand(device.name, `${svc.uuid} ${ch.uuid}`);
+            const stream = createLaserStreamParser(hint);
+            const onChanged = (ev) => {
+                if (device !== activeDevice) return;
+                const dv = ev.target?.value;
+                if (!dv) return;
+                hasReceivedDevicePacket = true;
+                const rawHex = toHex(dv);
+                const { readings, controls, buffering } = stream(dv);
+                if (buffering && !readings.length && !controls.length) return;
+
+                if (readings.length) {
+                    const now = Date.now();
+                    if (rawHex === lastBleEmit.hex && now - lastBleEmit.ts < 650) return;
+                    for (const reading of readings) {
+                        recordIncomingReading(reading.mm, reading.brand, rawHex);
+                    }
+                    lastBleEmit = { hex: rawHex, mm: readings[readings.length - 1].mm, ts: now };
+                }
+                for (const control of controls) {
+                    const info = control.records.map(r => `${r.siid}.${r.piid}=${r.val}`).join(' ');
+                    pushLog(`Trạng thái ${control.brand} [${info}]`);
+                    emit();
+                }
+                if (!buffering && !readings.length && !controls.length) {
+                    pushLog(`Packet lạ [${rawHex}] (${svc.uuid.slice(4, 8)}/${chUuid.slice(4, 8)})`);
+                    emit();
+                }
+            };
+            ch.addEventListener('characteristicvaluechanged', onChanged, signal ? { signal } : undefined);
+            notifyCount++;
+        }
+    }
+
+    state.status = 'connected';
+    state.deviceName = device.name || 'Thước Laser BLE';
+    state.canSync = !!activeWriteChar;
+    state.brand = hasGranwin
+        ? 'FNIRSI IR40'
+        : services.some(s => s.uuid.includes('3ab10100'))
+            ? 'Leica DISTO'
+            : services.some(s => s.uuid.includes('5301'))
+                ? 'Bosch GLM'
+                : (device.name || 'Laser BLE');
+    state.error = notifyCount === 0
+        ? 'Kết nối được BLE nhưng chưa mở được kênh Notify — thử bấm Kết nối lại hoặc Đồng bộ.'
+        : '';
+    pushLog(`Đã kết nối ${state.deviceName} (${notifyCount} kênh đo${activeWriteChar ? ' · có EE03' : ''})`);
+    emit();
+
+    // Gửi lệnh đồng bộ FNIRSI sau khi mở Notify + thử lại 1 lần ở 1.8s nếu thước chưa phản hồi
+    if (activeWriteChar) {
+        setTimeout(() => {
+            if (device === activeDevice && state.status === 'connected' && activeWriteChar) {
+                syncBluetoothLaserHandshake();
+            }
+        }, 420);
+        setTimeout(() => {
+            if (device === activeDevice && state.status === 'connected' && activeWriteChar && !hasReceivedDevicePacket) {
+                syncBluetoothLaserHandshake();
+            }
+        }, 1800);
+    }
+    return state;
+}
+
+function scheduleAutoReconnect(device, attempt = 0) {
+    clearReconnectTimer();
+    if (manualDisconnect || device !== activeDevice) return;
+    const delays = [800, 1800, 3500, 6000];
+    if (attempt >= delays.length) {
+        state.status = 'disconnected';
+        state.error = 'Thước laser đã ngắt kết nối (tắt nguồn hoặc ngoài vùng). Bấm Kết nối để nối lại.';
+        pushLog(`Hết lượt tự kết nối lại tới ${device.name || 'thiết bị'}`);
+        emit();
+        return;
+    }
+    state.status = 'reconnecting';
+    state.error = '';
+    pushLog(`Tự kết nối lại ${device.name || 'thước laser'} (lần ${attempt + 1}/${delays.length})…`);
+    emit();
+    reconnectTimer = setTimeout(async () => {
+        if (manualDisconnect || device !== activeDevice) return;
+        try {
+            await bindGattDevice(device);
+        } catch {
+            scheduleAutoReconnect(device, attempt + 1);
+        }
+    }, delays[attempt]);
+}
+
+if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && activeDevice && !manualDisconnect && !activeDevice.gatt?.connected) {
+            scheduleAutoReconnect(activeDevice, 0);
+        }
+    });
+}
+
 export async function disconnectBluetoothLaser() {
+    manualDisconnect = true;
+    clearReconnectTimer();
+    if (gattOpAbort) {
+        try { gattOpAbort.abort(); } catch { /* ignore */ }
+        gattOpAbort = null;
+    }
     try {
         if (connectedGatt && connectedGatt.connected) connectedGatt.disconnect();
     } catch { /* ignore */ }
     activeDevice = null;
     connectedGatt = null;
     activeWriteChar = null;
-    lastBleEmit = { mm: 0, ts: 0 };
+    lastBleEmit = { hex: '', mm: 0, ts: 0 };
     state.status = 'disconnected';
     state.canSync = false;
+    state.error = '';
     pushLog('Đã ngắt kết nối thước laser');
     emit();
 }
 
+export async function reconnectBluetoothLaser() {
+    if (!activeDevice) return connectBluetoothLaser();
+    manualDisconnect = false;
+    clearReconnectTimer();
+    state.status = 'connecting';
+    state.error = '';
+    emit();
+    try {
+        return await bindGattDevice(activeDevice);
+    } catch {
+        return connectBluetoothLaser();
+    }
+}
+
 export async function connectBluetoothLaser() {
     if (!isWebBluetoothSupported()) {
-        const msg = 'Trình duyệt/thiết bị hiện tại không hỗ trợ Web Bluetooth (hãy dùng Chrome/Edge trên Android hoặc Windows).';
+        const ios = isIOSDevice();
+        const msg = ios
+            ? 'Trình duyệt Safari trên iPhone/iPad chưa hỗ trợ Web Bluetooth. Hãy mở trang này bằng app Bluefy (App Store) để kết nối trực tiếp.'
+            : 'Trình duyệt/thiết bị hiện tại không hỗ trợ Web Bluetooth (hãy dùng Chrome/Edge trên Android hoặc Windows).';
         state.error = msg;
         pushLog(msg);
         emit();
         throw new Error(msg);
     }
 
+    manualDisconnect = false;
+    clearReconnectTimer();
     state.status = 'connecting';
     state.error = '';
     activeWriteChar = null;
     state.canSync = false;
-    lastBleEmit = { mm: 0, ts: 0 };
+    lastBleEmit = { hex: '', mm: 0, ts: 0 };
     pushLog('Đang tìm thiết bị thước laser Bluetooth…');
     emit();
 
@@ -410,116 +748,20 @@ export async function connectBluetoothLaser() {
         });
         activeDevice = device;
         device.addEventListener('gattserverdisconnected', () => {
+            if (device !== activeDevice) return;
             activeWriteChar = null;
-            state.status = 'disconnected';
             state.canSync = false;
-            pushLog(`Mất kết nối tới ${device.name || 'thiết bị'}`);
-            emit();
+            if (manualDisconnect) {
+                state.status = 'disconnected';
+                pushLog(`Đã ngắt kết nối ${device.name || 'thiết bị'}`);
+                emit();
+            } else {
+                pushLog(`Mất kết nối tạm thời tới ${device.name || 'thiết bị'} — đang tự nối lại…`);
+                scheduleAutoReconnect(device, 0);
+            }
         });
 
-        const server = await device.gatt.connect();
-        connectedGatt = server;
-
-        let services = [];
-        try {
-            services = await server.getPrimaryServices();
-        } catch {
-            services = [];
-        }
-        // Fallback thăm dò từng UUID trong trường hợp trình duyệt Android lọc bớt getPrimaryServices()
-        if (!services.length) {
-            for (const uuid of LASER_OPTIONAL_SERVICES) {
-                try {
-                    const s = await server.getPrimaryService(uuid);
-                    if (s) services.push(s);
-                } catch { /* service not present */ }
-            }
-        }
-
-        let notifyCount = 0;
-        let hasGranwin = false;
-
-        for (const svc of services) {
-            const svcUuid = (svc.uuid || '').toLowerCase();
-            if (svcUuid.includes('ee01')) hasGranwin = true;
-
-            let chars = [];
-            try {
-                chars = await svc.getCharacteristics();
-            } catch {
-                continue;
-            }
-            const capSummary = chars.map(c => {
-                const flags = [
-                    c.properties?.notify ? 'N' : '',
-                    c.properties?.indicate ? 'I' : '',
-                    c.properties?.write ? 'W' : '',
-                    c.properties?.writeWithoutResponse ? 'Wnr' : '',
-                ].filter(Boolean).join('/');
-                return `${(c.uuid || '').slice(4, 8)}:${flags || '?'}`;
-            }).join(', ');
-            pushLog(`Service ${svcUuid.slice(4, 8)}: [${capSummary}]`);
-
-            for (const ch of chars) {
-                const chUuid = (ch.uuid || '').toLowerCase();
-                if (svcUuid.includes('ee01') && (chUuid.includes('ee03') || ch.properties?.write || ch.properties?.writeWithoutResponse)) {
-                    activeWriteChar = ch;
-                }
-                if (!ch.properties.notify && !ch.properties.indicate) continue;
-                try {
-                    await ch.startNotifications();
-                    const hint = inferBrand(device.name, `${svc.uuid} ${ch.uuid}`);
-                    const stream = createLaserStreamParser(hint);
-                    ch.addEventListener('characteristicvaluechanged', (ev) => {
-                        const dv = ev.target?.value;
-                        if (!dv) return;
-                        const { reading, control, buffering } = stream(dv);
-                        if (buffering) return;
-                        if (reading) {
-                            // Chống dội 550ms giống RangeFinder APK (tránh nhảy 2 tường liên tiếp khi firmware gửi đúp gói 2.5)
-                            const now = Date.now();
-                            if (reading.mm === lastBleEmit.mm && now - lastBleEmit.ts < 550) return;
-                            lastBleEmit = { mm: reading.mm, ts: now };
-                            recordIncomingReading(reading.mm, reading.brand, toHex(dv));
-                        } else if (control) {
-                            const info = control.records.map(r => `${r.siid}.${r.piid}=${r.val}`).join(' ');
-                            pushLog(`Trạng thái ${control.brand} [${info}]`);
-                            emit();
-                        } else {
-                            pushLog(`Packet lạ [${toHex(dv)}] (${svc.uuid.slice(4, 8)}/${chUuid.slice(4, 8)})`);
-                            emit();
-                        }
-                    });
-                    notifyCount++;
-                } catch { /* skip non-subscribable char */ }
-            }
-        }
-
-        state.status = 'connected';
-        state.deviceName = device.name || 'Thước Laser BLE';
-        state.canSync = !!activeWriteChar;
-        state.brand = hasGranwin
-            ? 'FNIRSI IR40'
-            : services.some(s => s.uuid.includes('3ab10100'))
-                ? 'Leica DISTO'
-                : services.some(s => s.uuid.includes('5301'))
-                    ? 'Bosch GLM'
-                    : (device.name || 'Laser BLE');
-        pushLog(`Đã kết nối ${state.deviceName} (${notifyCount} kênh đo${activeWriteChar ? ' · có EE03' : ''})`);
-        if (notifyCount === 0) {
-            state.error = 'Kết nối được BLE nhưng chưa mở được kênh Notify — kiểm tra UUID thiết bị hoặc bấm Kết nối lại.';
-        }
-        emit();
-
-        // Gửi lệnh hỏi thông số như RangeFinder APK sau khi mở Notify ee02
-        if (activeWriteChar) {
-            setTimeout(() => {
-                if (state.status === 'connected' && activeWriteChar) {
-                    syncBluetoothLaserHandshake();
-                }
-            }, 300);
-        }
-        return state;
+        return await bindGattDevice(device);
     } catch (err) {
         state.status = 'disconnected';
         state.error = err?.message || 'Không kết nối được thiết bị';

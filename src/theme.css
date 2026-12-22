@@ -1511,6 +1511,178 @@ input, textarea {
 .numpad-actions { display: flex; gap: 10px; }
 .numpad-actions .btn { flex: 1; height: 46px; font-size: 15px; }
 
+/* ============ Compact Laser HUD Dock (không che mặt bằng) ============ */
+.laser-dock-wrap {
+    position: fixed;
+    left: 10px;
+    right: 10px;
+    bottom: calc(12px + var(--sab));
+    z-index: 95;
+    display: flex;
+    justify-content: center;
+    pointer-events: none;
+}
+
+.laser-dock {
+    width: 100%;
+    max-width: 540px;
+    background: rgba(255, 255, 255, 0.96);
+    backdrop-filter: blur(10px);
+    border: 1.5px solid #cbd5e1;
+    border-radius: 16px;
+    padding: 8px 10px;
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+    pointer-events: auto;
+    animation: slideUp .18s cubic-bezier(.2, .9, .3, 1);
+}
+
+.laser-dock-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 7px;
+    font-size: 12px;
+}
+
+.laser-dock-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: #fef2f2;
+    color: #b91c1c;
+    border: 1px solid #fecaca;
+    font-weight: 800;
+    white-space: nowrap;
+}
+
+.laser-dock-cur {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--ink-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.laser-dock-status {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #475569;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.laser-dock-status.on {
+    background: #ecfdf5;
+    border-color: #a7f3d0;
+    color: #047857;
+}
+
+.laser-dock-status.warn {
+    background: #fffbeb;
+    border-color: #fde68a;
+    color: #b45309;
+}
+
+.laser-dock-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg);
+    color: var(--ink-2);
+    flex-shrink: 0;
+}
+
+.laser-dock-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.laser-dock-row .btn {
+    height: 40px;
+    padding: 0 11px;
+    font-size: 13px;
+    border-radius: 10px;
+    flex-shrink: 0;
+}
+
+.laser-dock-input-wrap {
+    flex: 1;
+    min-width: 0;
+    height: 40px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 8px 0 10px;
+    border-radius: 10px;
+    border: 1.5px solid #94a3b8;
+    background: #ffffff;
+}
+
+.laser-dock-input-wrap:focus-within {
+    border-color: var(--red);
+}
+
+.laser-dock-input {
+    width: 100%;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    font-size: 16px;
+    font-weight: 800;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+}
+
+.laser-dock-paste {
+    padding: 3px 7px;
+    border-radius: 6px;
+    background: #eff6ff;
+    color: #1d4ed8;
+    font-size: 11px;
+    font-weight: 700;
+    flex-shrink: 0;
+}
+
+.laser-quick-card {
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1.5px solid #cbd5e1;
+    background: #f8fafc;
+    margin-bottom: 10px;
+}
+
+.laser-quick-card.on {
+    background: #ecfdf5;
+    border-color: #86efac;
+}
+
+.laser-ios-card {
+    margin-top: 8px;
+    padding: 9px 10px;
+    border-radius: 9px;
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    color: #78350f;
+    font-size: 11.5px;
+    line-height: 1.5;
+}
+
 /* ============ Inputs ============ */
 .field { margin-bottom: 13px; }
 .field label {

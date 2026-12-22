@@ -35,6 +35,7 @@ import {
     parseLaserPacket,
     parseGranwinPacket,
     createLaserStreamParser,
+    parseLaserClipboardText,
     LASER_OPTIONAL_SERVICES,
     emitSimulatedLaserReading,
     getBufferedLaserReading,
@@ -443,6 +444,21 @@ test('FNIRSI IR40 / RangeFinder Granwin BLE: giai ma goi TLV don, ghep chunk >20
     const cfgPkt = hexToBytes('000402060100'); // siid=2, piid=6 (unit=m)
     assert.equal(parseLaserPacket(cfgPkt), null);
     assert.equal(parseGranwinPacket(cfgPkt)?.control, true);
+
+    // 4. Coalesced frames (nhiều gói dính liền trong 1 notification MTU lớn: config 2.6 + đo 2450mm + đo 3120mm)
+    const coalesced = hexToBytes(
+        '000402060100'
+        + '000e0201140000000002051400000992' // 2450 mm
+        + '000e0201140000000002051400000c30', // 3120 mm
+    );
+    const coalRes = createLaserStreamParser('fnirsi')(coalesced, 2000);
+    assert.equal(coalRes.controls.length, 1);
+    assert.deepEqual(coalRes.readings.map(r => r.mm), [2450, 3120]);
+
+    // 5. Clipboard helper cho iOS/Desktop
+    assert.equal(parseLaserClipboardText('3.452m'), 3452);
+    assert.equal(parseLaserClipboardText('2,73 m'), 2730);
+    assert.equal(parseLaserClipboardText('4206 mm'), 4206);
 });
 
 console.log(`\n===== FIELD SURVEY PRO TEST: ${passed} pass, 0 fail =====`);

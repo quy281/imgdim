@@ -1,15 +1,18 @@
 import React, { useEffect, useState, useMemo } from 'react';
 import {
-    X, Bluetooth, Check, AlertTriangle, FileSpreadsheet, Printer, Plus,
+    X, Bluetooth, Check, AlertTriangle, FileSpreadsheet, Printer, Plus, Copy, ClipboardPaste,
     RotateCw, FlipHorizontal2, FlipVertical2, Magnet, Lightbulb, ArrowUp, ArrowDown, ArrowLeft, ArrowRight,
 } from 'lucide-react';
 import {
     subscribeLaser,
     connectBluetoothLaser,
+    reconnectBluetoothLaser,
     disconnectBluetoothLaser,
     syncBluetoothLaserHandshake,
     emitSimulatedLaserReading,
     isWebBluetoothSupported,
+    getLaserEnvironmentInfo,
+    parseLaserClipboardText,
     getBufferedLaserReading,
 } from '../lib/bluetoothLaser';
 import {
@@ -34,6 +37,117 @@ import { downloadText, stamp } from '../lib/export';
 import { toast } from '../ui/Toast';
 
 // ===== 1. Thước Laser Bluetooth =====
+async function copyUrlForBluefy() {
+    const url = typeof window !== 'undefined' ? window.location.href : '';
+    if (!url) return;
+    try {
+        await navigator.clipboard.writeText(url);
+        toast('Đã copy link — mở app Bluefy trên iPhone và dán vào thanh địa chỉ', 'ok');
+    } catch {
+        toast('Không copy tự động được — hãy sao chép địa chỉ web từ thanh Safari', 'err');
+    }
+}
+
+/** Card kết nối nhanh dùng chung ngay trong Thiết lập vẽ / Cài đặt trang chủ / Modal Laser */
+export function LaserConnectQuickCard({ onOpenDetail, compact = false }) {
+    const [st, setSt] = useState({ status: 'disconnected', deviceName: '', brand: '', error: '', canSync: false, lastReading: null });
+    useEffect(() => subscribeLaser(setSt), []);
+
+    const env = getLaserEnvironmentInfo();
+    const isConnected = st.status === 'connected';
+    const isReconnecting = st.status === 'reconnecting';
+    const isBusy = st.status === 'connecting';
+
+    const statusText = isConnected
+        ? `Đã kết nối: ${st.deviceName} (${st.brand})`
+        : isReconnecting
+            ? 'Đang tự kết nối lại thước laser…'
+            : isBusy
+                ? 'Đang tìm thước Bluetooth…'
+                : 'Chưa kết nối thước laser';
+
+    const doConnect = () => {
+        if (st.deviceName && !isConnected) {
+            reconnectBluetoothLaser().catch(err => toast(err.message, 'err'));
+        } else {
+            connectBluetoothLaser().catch(err => toast(err.message, 'err'));
+        }
+    };
+
+    const doPasteClipboard = async () => {
+        try {
+            const txt = await navigator.clipboard.readText();
+            const mm = parseLaserClipboardText(txt);
+            if (!mm) {
+                toast('Clipboard chưa có số đo hợp lệ (vd: 2.750 hoặc 2750mm)', 'err');
+                return;
+            }
+            emitSimulatedLaserReading(mm);
+            toast(`Đã nhận số đo từ clipboard: ${mm} mm`, 'ok');
+        } catch {
+            toast('Trình duyệt cần bạn chạm ô số và chọn Dán trực tiếp', 'err');
+        }
+    };
+
+    return (
+        <div className={`laser-quick-card ${isConnected ? 'on' : ''}`}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Bluetooth size={17} color={isConnected ? '#059669' : isReconnecting ? '#d97706' : '#0284c7'} />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700, color: isConnected ? '#047857' : isReconnecting ? '#b45309' : '#1e293b' }}>
+                        {statusText}
+                    </div>
+                    {!compact && st.lastReading && (
+                        <div style={{ fontSize: 11.5, color: '#0369a1', marginTop: 2 }}>
+                            Số gần nhất: <b>{st.lastReading.mm} mm</b> ({st.lastReading.metersText}m)
+                        </div>
+                    )}
+                </div>
+                {onOpenDetail && (
+                    <button type="button" className="btn" style={{ minHeight: 32, padding: '0 9px', fontSize: 11.5 }} onClick={onOpenDetail}>
+                        Log
+                    </button>
+                )}
+            </div>
+
+            {st.error && <div style={{ fontSize: 11.5, color: '#dc2626', marginTop: 5 }}>{st.error}</div>}
+
+            {env.needsBluefy ? (
+                <div className="laser-ios-card">
+                    <b>iPhone / iPad (Safari chặn Bluetooth):</b> Apple không mở Web Bluetooth cho Safari/Chrome iOS. Để dùng trực tiếp FNIRSI IR40 / Leica / Bosch: tải app miễn phí <b>Bluefy</b> trên App Store và mở lại trang này trong Bluefy.
+                    <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+                        <button type="button" className="btn" style={{ minHeight: 32, padding: '0 10px', fontSize: 11.5, background: '#fff' }} onClick={copyUrlForBluefy}>
+                            <Copy size={13} /> Copy link cho Bluefy
+                        </button>
+                        <button type="button" className="btn" style={{ minHeight: 32, padding: '0 10px', fontSize: 11.5, background: '#fff' }} onClick={doPasteClipboard}>
+                            <ClipboardPaste size={13} /> Dán số đo
+                        </button>
+                    </div>
+                </div>
+            ) : (
+                <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                    {!isConnected ? (
+                        <button type="button" className="btn btn-primary" style={{ flex: 1, minHeight: 36, fontSize: 12.5 }} onClick={doConnect}>
+                            <Bluetooth size={14} /> {isReconnecting ? 'Thử nối lại ngay' : (st.deviceName ? 'Kết nối lại nhanh' : 'Kết nối Thước Laser')}
+                        </button>
+                    ) : (
+                        <>
+                            {st.canSync && (
+                                <button type="button" className="btn" style={{ minHeight: 36, fontSize: 12 }} onClick={syncBluetoothLaserHandshake}>
+                                    Đồng bộ lại
+                                </button>
+                            )}
+                            <button type="button" className="btn" style={{ flex: 1, minHeight: 36, fontSize: 12 }} onClick={disconnectBluetoothLaser}>
+                                Ngắt kết nối
+                            </button>
+                        </>
+                    )}
+                </div>
+            )}
+        </div>
+    );
+}
+
 export function LaserMeterModal({ open, onClose }) {
     const [st, setSt] = useState({ status: 'disconnected', logs: [], lastReading: null, deviceName: '', brand: '', error: '' });
     const [simVal, setSimVal] = useState('3450');
@@ -45,6 +159,7 @@ export function LaserMeterModal({ open, onClose }) {
 
     if (!open) return null;
     const supported = isWebBluetoothSupported();
+    const env = getLaserEnvironmentInfo();
     const buffered = getBufferedLaserReading();
 
     return (
@@ -54,22 +169,24 @@ export function LaserMeterModal({ open, onClose }) {
                     <Bluetooth size={20} color="#0284c7" />
                     <div style={{ flex: 1 }}>
                         <div className="sheet-title">Thước Laser Bluetooth</div>
-                        <div className="sheet-sub">Hỗ trợ FNIRSI IR40, Leica DISTO, Bosch GLM, Mileseey BLE · Bộ đệm 30 giây</div>
+                        <div className="sheet-sub">FNIRSI IR40, Leica DISTO, Bosch GLM, Mileseey · Tự nối lại + Bộ đệm 30s</div>
                     </div>
                     <button className="icon-btn" onClick={onClose}><X size={18} /></button>
                 </div>
 
                 <div style={{
                     padding: '10px 12px', borderRadius: 10, marginBottom: 10,
-                    background: st.status === 'connected' ? '#ecfdf5' : '#f8fafc',
-                    border: `1px solid ${st.status === 'connected' ? '#a7f3d0' : '#cbd5e1'}`,
+                    background: st.status === 'connected' ? '#ecfdf5' : st.status === 'reconnecting' ? '#fffbeb' : '#f8fafc',
+                    border: `1px solid ${st.status === 'connected' ? '#a7f3d0' : st.status === 'reconnecting' ? '#fde68a' : '#cbd5e1'}`,
                 }}>
-                    <div style={{ fontSize: 13, fontWeight: 700, color: st.status === 'connected' ? '#047857' : '#334155' }}>
+                    <div style={{ fontSize: 13, fontWeight: 700, color: st.status === 'connected' ? '#047857' : st.status === 'reconnecting' ? '#b45309' : '#334155' }}>
                         {st.status === 'connected'
                             ? `Đã kết nối: ${st.deviceName} (${st.brand})`
-                            : st.status === 'connecting'
-                                ? 'Đang tìm thiết bị Bluetooth…'
-                                : 'Chưa kết nối thước laser'}
+                            : st.status === 'reconnecting'
+                                ? `Đang tự kết nối lại tới ${st.deviceName || 'thước laser'}…`
+                                : st.status === 'connecting'
+                                    ? 'Đang tìm thiết bị Bluetooth…'
+                                    : 'Chưa kết nối thước laser'}
                     </div>
                     {buffered && (
                         <div style={{ fontSize: 12, color: '#0369a1', marginTop: 4 }}>
@@ -77,14 +194,14 @@ export function LaserMeterModal({ open, onClose }) {
                         </div>
                     )}
                     {st.error && <div style={{ fontSize: 12, color: '#dc2626', marginTop: 4 }}>{st.error}</div>}
-                    <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                    <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
                         {st.status !== 'connected' ? (
                             <button
                                 className="btn btn-primary"
                                 style={{ flex: 1 }}
-                                onClick={() => connectBluetoothLaser().catch(err => toast(err.message, 'err'))}
+                                onClick={() => (st.deviceName ? reconnectBluetoothLaser() : connectBluetoothLaser()).catch(err => toast(err.message, 'err'))}
                             >
-                                <Bluetooth size={15} /> {supported ? 'Kết nối Thước Laser' : 'Thử kết nối BLE'}
+                                <Bluetooth size={15} /> {env.needsBluefy ? 'Mở bằng Bluefy trên iOS' : (supported ? (st.deviceName ? 'Kết nối lại nhanh' : 'Kết nối Thước Laser') : 'Thử kết nối BLE')}
                             </button>
                         ) : (
                             <>
@@ -99,6 +216,16 @@ export function LaserMeterModal({ open, onClose }) {
                             </>
                         )}
                     </div>
+                    {env.needsBluefy && (
+                        <div className="laser-ios-card">
+                            <b>Hướng dẫn dùng trên iPhone / iPad:</b> Safari/Chrome iOS không hỗ trợ Web Bluetooth. Hãy cài app <b>Bluefy - Web BLE Browser</b> (miễn phí trên App Store), bấm nút Copy bên dưới và dán link vào Bluefy để bắn thước laser trực tiếp vào bản vẽ.
+                            <div style={{ marginTop: 6 }}>
+                                <button type="button" className="btn" style={{ minHeight: 32, padding: '0 10px', fontSize: 12, background: '#fff' }} onClick={copyUrlForBluefy}>
+                                    <Copy size={13} /> Copy link web để mở trong Bluefy
+                                </button>
+                            </div>
+                        </div>
+                    )}
                 </div>
 
                 <div style={{ padding: '8px 10px', borderRadius: 9, border: '1px dashed #cbd5e1', marginBottom: 10 }}>

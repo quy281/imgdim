@@ -46,6 +46,7 @@ import { subscribeLaser, getBufferedLaserReading } from '../lib/bluetoothLaser';
 import StairSectionModal from '../plan/StairSectionModal';
 import {
     LaserMeterModal,
+    LaserConnectQuickCard,
     SummaryModal,
     BoqModal,
     CornerAnglesModal,
@@ -410,6 +411,11 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         const plan = planArg || docRef.current.plan;
         const wall = plan.walls.find(w => w.id === wallId);
         if (!wall) return;
+        // Khi đã kết nối Laser, bấm vào bất kỳ tường/nhãn KT nào -> đo tuần tự gọn (bắn xong nhảy sang tường tiếp theo)
+        if (!isAuto && (laserState.status === 'connected' || laserState.status === 'reconnecting')) {
+            startSeqMeasure(wallId);
+            return;
+        }
         const a = plan.nodes.find(n => n.id === wall.a);
         const b = plan.nodes.find(n => n.id === wall.b);
         if (!a || !b) return;
@@ -422,6 +428,10 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         setNumpad({
             title: isAuto ? 'Số đo laser — tường đầu tiên (lọt lòng)' : 'Chiều dài lọt lòng',
             initial: curInner,
+            measured: !!wall.edited,
+            compactOnLaser: true,
+            autoSubmitOnLaser: true,
+            onOpenLaserModal: () => setShowLaserModal(true),
             hint: !plan.calibrated
                 ? `Lần nhập đầu tiên: nhập kích thước lọt lòng${trimNote} — toàn bộ hình sẽ scale theo tỉ lệ này`
                 : `Đang nhập kích thước lọt lòng mặt trong tường${trimNote}`,
@@ -535,6 +545,9 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         setNumpad({
             title: `Đo lọt lòng ${wallName}`,
             initial: curInner,
+            measured: !!wall.edited,
+            compactOnLaser: true,
+            onOpenLaserModal: () => setShowLaserModal(true),
             hint: !plan.calibrated
                 ? `Lần nhập đầu tiên (lọt lòng${trimNote}): toàn bộ hình sẽ scale theo tỉ lệ này`
                 : `Đo mặt trong góc tới góc${trimNote} · bắn Laser để tự nhảy sang tường kế tiếp`,
@@ -547,7 +560,7 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                 onPrev: () => openSeqAtIndex(wallIds, safeIdx - 1, docRef.current.plan),
                 onSkip: () => openSeqAtIndex(wallIds, safeIdx + 1, docRef.current.plan),
             },
-            onOK: (val) => {
+            onOK: (val, meta) => {
                 const p = docRef.current.plan;
                 const liveWall = p.walls.find(w => w.id === wallId);
                 const liveSpan = liveWall ? wallInnerSpan(p, liveWall) : span;
@@ -563,6 +576,7 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                     updatedPlan = recomputeRooms(resized);
                     commit(updatedPlan, undefined);
                     if (warning) toast(warning);
+                    else if (meta?.fromLaser) toast(`Tường ${wallName}: ${val} mm`, 'ok');
                 }
                 openSeqAtIndex(wallIds, safeIdx + 1, updatedPlan);
             },
@@ -1207,9 +1221,20 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                         <MapPin size={12} /> {hasLocation(doc) ? formatLocation(doc.location) : 'Lấy vị trí'}
                     </div>
                 </button>
+                <button
+                    className="icon-btn"
+                    title="Kết nối Thước Laser Bluetooth (FNIRSI IR40 / Leica / Bosch)"
+                    style={laserState.status === 'connected' ? { color: '#059669', background: '#ecfdf5' } : laserState.status === 'reconnecting' ? { color: '#d97706', background: '#fffbeb' } : laserBuffered ? { color: '#0284c7', background: '#f0f9ff' } : {}}
+                    onClick={() => setShowLaserModal(true)}
+                >
+                    <Bluetooth size={19} />
+                    {(laserState.status === 'connected' || laserState.status === 'reconnecting' || laserBuffered) && (
+                        <span style={{ position: 'absolute', top: 5, right: 5, width: 7, height: 7, borderRadius: '50%', background: laserState.status === 'connected' ? '#10b981' : laserState.status === 'reconnecting' ? '#f59e0b' : '#0284c7' }} />
+                    )}
+                </button>
                 <button className="icon-btn" style={{ opacity: canUndo ? 1 : .3 }} onClick={undo} title="Hoàn tác"><Undo2 size={20} /></button>
                 <button className="icon-btn" style={{ opacity: canRedo ? 1 : .3 }} onClick={redo} title="Làm lại"><Redo2 size={20} /></button>
-                <button className="icon-btn" onClick={() => setShowSettings(true)} title="Thiết lập vẽ"><Settings2 size={20} /></button>
+                <button className="icon-btn" onClick={() => setShowSettings(true)} title="Thiết lập vẽ & Kết nối Laser"><Settings2 size={20} /></button>
                 <button className={`icon-btn${showNotes ? ' icon-btn-on' : ''}`}
                     style={showNotes ? { color: 'var(--blue)', background: 'var(--blue-soft)' } : {}}
                     onClick={() => setShowNotes(v => !v)} title="Ghi chú">
@@ -1388,7 +1413,7 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                 )}
 
                 {/* Selection action bar */}
-                {sel?.kind === 'wall' && mode === 'select' && (() => {
+                {sel?.kind === 'wall' && mode === 'select' && !numpad && (() => {
                     const selW = doc.plan.walls.find(w => w.id === sel.id);
                     const hasSegLocks = !!(selW?.segLocks && Object.keys(selW.segLocks).length > 0);
                     const na = selW ? doc.plan.nodes.find(n => n.id === selW.a) : null;
@@ -2016,7 +2041,10 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
             </Sheet>
 
             {/* Draw settings */}
-            <Sheet open={showSettings} onClose={() => setShowSettings(false)} title="Thiết lập vẽ">
+            <Sheet open={showSettings} onClose={() => setShowSettings(false)} title="Thiết lập vẽ & Kết nối">
+                <div style={{ padding: '0 0 4px', fontSize: 13, fontWeight: 700, color: 'var(--ink-2)' }}>Thước Laser Bluetooth (FNIRSI IR40 / Leica / Bosch)</div>
+                <LaserConnectQuickCard onOpenDetail={() => { setShowSettings(false); setShowLaserModal(true); }} />
+
                 <div style={{ padding: '6px 0 4px', fontSize: 13, fontWeight: 700, color: 'var(--ink-2)' }}>Mức hiển thị kích thước (DIM)</div>
                 <div className="chip-row">
                     {[
