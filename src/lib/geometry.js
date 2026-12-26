@@ -626,6 +626,231 @@ export function bboxOfElevation(len, H, slabT = SLAB_DEFAULT) {
     return { x: -pad, y: -(H + slabT) - pad, width: len + pad * 2, height: H + slabT + pad * 2 };
 }
 
+/**
+ * Tìm mặt đứng cho một bức tường bất kỳ (kể cả tường chữ L / U hoặc tường rời chưa khép phòng).
+ * Nếu tường thuộc một phòng khép kín -> trả về toàn bộ các mặt phòng đó;
+ * Ngược lại -> tạo danh sách mặt đứng cho cụm tường rời/hở để vẫn khảo sát được.
+ */
+export function planElevationFaces(plan, focusWallId = null) {
+    const rooms = plan?.rooms || [];
+    if (focusWallId) {
+        const w = (plan?.walls || []).find(x => x.id === focusWallId);
+        if (w) {
+            const owner = rooms.find(r => {
+                const ids = r.nodeIds || [];
+                for (let i = 0; i < ids.length; i++) {
+                    const a = ids[i], b = ids[(i + 1) % ids.length];
+                    if ((w.a === a && w.b === b) || (w.a === b && w.b === a)) return true;
+                }
+                return false;
+            });
+            if (owner) {
+                const faces = roomFaces(plan, owner);
+                if (faces.some(f => f.wallId === focusWallId)) {
+                    return { roomId: owner.id, faces, wallId: focusWallId };
+                }
+            }
+        }
+    } else if (rooms.length > 0) {
+        const faces = roomFaces(plan, rooms[0]);
+        if (faces.length > 0) {
+            return { roomId: rooms[0].id, faces, wallId: faces[0].wallId };
+        }
+    }
+
+    const faces = [];
+    let idx = 0;
+    for (const w of (plan?.walls || [])) {
+        if (w.column) continue;
+        const fr = wallFrame(plan, w.id, null);
+        if (!fr || fr.len < 50) continue;
+        faces.push({
+            wallId: w.id,
+            len: fr.len,
+            doorW: (w.openings || []).filter(o => o.type === 'door').reduce((m, o) => Math.max(m, o.width), 0),
+            label: String.fromCharCode(65 + idx),
+        });
+        idx++;
+    }
+    if (!faces.length) return null;
+    const pickedId = (focusWallId && faces.some(f => f.wallId === focusWallId))
+        ? focusWallId
+        : faces[0].wallId;
+    return { roomId: null, faces, wallId: pickedId };
+}
+
+/**
+ * Quy đổi vị trí trên Mặt đứng (uLeftView cách mép trái, cao độ zBottom từ sàn)
+ * sang toạ độ Mặt bằng (x, y, z, rot) để đồng bộ hai chiều Mặt đứng <-> Mặt bằng.
+ */
+export function placeItemOnWallFrame(frame, itemSize, uLeftView, zBottom, opts = {}) {
+    if (!frame) return null;
+    const half = (frame.wall.thickness || 110) / 2;
+    const w = Math.max(10, Number(itemSize?.w) || 100);
+    const d = Math.max(10, Number(itemSize?.d) || 50);
+    const uCenterView = opts.byCenter ? Number(uLeftView) : (Number(uLeftView) + w / 2);
+    const uPlan = frame.toU(uCenterView);
+    const qSigned = (half + Math.max(0, Number(opts.wallGap) || 0) + d / 2) * frame.side;
+    const x = Math.round(frame.a.x + frame.ux * uPlan + frame.nx * qSigned);
+    const y = Math.round(frame.a.y + frame.uy * uPlan + frame.ny * qSigned);
+    const rot = Math.round(((Math.atan2(frame.side * frame.uy, frame.side * frame.ux) * 180) / Math.PI) * 10) / 10;
+    const z = Math.max(0, Math.round(Number(zBottom) || 0));
+    return { x, y, z, rot };
+}
+
+/**
+ * Sinh chuỗi các kích thước cần đo theo thứ tự cho chế độ "Đo lần lượt Mặt đứng":
+ *  1) Cao trần -> 2) Chuỗi ngang & cao độ cửa (trái -> phải) -> 3) Cao độ & vị trí điện/nước/đồ treo tường.
+ */
+export function elevationMeasureSteps(frame, room, furniture = [], settings = {}, resolveCatalogItem = null) {
+    if (!frame) return [];
+    const { wall, len, toU } = frame;
+    const H = ceilingHeight(room, settings);
+    const steps = [];
+
+    steps.push({
+        id: 'ceil',
+        kind: 'ceiling',
+        title: `Cao trần thông thủy${room?.name ? ` (${room.name})` : ''}`,
+        shortLabel: 'Cao trần',
+        cur: Math.round(H),
+        measured: room ? Number.isFinite(room.h) : Number.isFinite(settings.ceilingH),
+        allowZero: false,
+    });
+
+    const chain = wallSegments(wall, len);
+    const visualChain = chain.map(s => {
+        const ua = toU(s.from), ub = toU(s.to);
+        return { ...s, v0: Math.min(ua, ub), v1: Math.max(ua, ub) };
+    }).sort((p, q) => p.v0 - q.v0);
+
+    if (!(wall.openings || []).length) {
+        steps.push({
+            id: `wall-${wall.id}`,
+            kind: 'wall_len',
+            wallId: wall.id,
+            title: 'Chiều dài mặt tường',
+            shortLabel: 'Dài tường',
+            cur: Math.round(len),
+            measured: !!wall.edited,
+            allowZero: false,
+        });
+    } else {
+        for (const s of visualChain) {
+            if (s.kind === 'seg' && s.len >= 1) {
+                steps.push({
+                    id: `seg-${s.idx}`,
+                    kind: 'elev_seg',
+                    wallId: wall.id,
+                    segIdx: s.idx,
+                    title: 'Đoạn tường ngang',
+                    shortLabel: 'Đoạn tường',
+                    cur: Math.round(s.len),
+                    measured: !!wall.segLocks?.[s.idx],
+                    allowZero: false,
+                });
+            } else if (s.kind === 'op') {
+                const op = (wall.openings || []).find(o => o.id === s.opId);
+                if (!op) continue;
+                const { sill, h, top, assumed } = openingV(op, settings);
+                const isWin = op.type !== 'door';
+                if (isWin || sill > 0) {
+                    steps.push({
+                        id: `sill-${op.id}`,
+                        kind: 'op_v',
+                        wallId: wall.id,
+                        opId: op.id,
+                        part: 'sill',
+                        title: `Bệ ${isWin ? 'cửa sổ' : 'ô cửa'} (từ sàn)`,
+                        shortLabel: 'Bệ cửa',
+                        cur: Math.round(sill),
+                        measured: !assumed,
+                        allowZero: true,
+                    });
+                    steps.push({
+                        id: `top-${op.id}`,
+                        kind: 'op_v',
+                        wallId: wall.id,
+                        opId: op.id,
+                        part: 'top',
+                        title: 'Cốt đỉnh cửa (▽ từ sàn)',
+                        shortLabel: 'Đỉnh cửa',
+                        cur: Math.round(top),
+                        measured: !assumed,
+                        allowZero: false,
+                    });
+                } else {
+                    steps.push({
+                        id: `h-${op.id}`,
+                        kind: 'op_v',
+                        wallId: wall.id,
+                        opId: op.id,
+                        part: 'op',
+                        title: 'Chiều cao cửa đi',
+                        shortLabel: 'Cao cửa',
+                        cur: Math.round(h),
+                        measured: !assumed,
+                        allowZero: false,
+                    });
+                }
+                steps.push({
+                    id: `opw-${op.id}`,
+                    kind: 'op_w',
+                    wallId: wall.id,
+                    opId: op.id,
+                    title: `Bề rộng ${isWin ? 'cửa sổ' : 'cửa đi'}`,
+                    shortLabel: 'Rộng cửa',
+                    cur: Math.round(op.width),
+                    measured: true,
+                    allowZero: false,
+                });
+            }
+        }
+    }
+
+    const wallItems = [];
+    for (const it of (furniture || [])) {
+        const cat = resolveCatalogItem ? resolveCatalogItem(it.kind) : null;
+        const size = { w: it.w || cat?.w || 600, d: it.d || cat?.d || 600 };
+        const pr = projectItemOnWall(frame, it, size);
+        if (!pr) continue;
+        const h = it.h ?? cat?.h ?? 800;
+        const z = Number.isFinite(it.z) ? it.z : (Number.isFinite(cat?.z) ? cat.z : 0);
+        const uLeft = Math.min(pr.u0, pr.u1);
+        wallItems.push({ it, cat, size, pr, h, z, uLeft });
+    }
+    wallItems.sort((p, q) => p.uLeft - q.uLeft);
+
+    for (const wi of wallItems) {
+        const name = wi.cat?.name || wi.it.name || 'Thiết bị';
+        const isWallPoint = wi.cat?.mount === 'wall' || wi.z > 0 || wi.h < 450;
+        if (isWallPoint) {
+            steps.push({
+                id: `fz-${wi.it.id}`,
+                kind: 'furn_z',
+                furnId: wi.it.id,
+                title: `${name} · Cao độ từ sàn (+Z)`,
+                shortLabel: `+Z ${name}`,
+                cur: Math.round(wi.z),
+                measured: true,
+                allowZero: true,
+            });
+        }
+        steps.push({
+            id: `fl-${wi.it.id}`,
+            kind: 'furn_left',
+            furnId: wi.it.id,
+            title: `${name} · Cách mép trái tường`,
+            shortLabel: `← ${name}`,
+            cur: Math.round(wi.uLeft),
+            measured: true,
+            allowZero: true,
+        });
+    }
+
+    return steps;
+}
+
 // Rebuild openings từ mảng chiều dài mới của chuỗi; validate trước khi ghi.
 function rebuildChain(wall, wallLen, chain, newLens) {
     for (let i = 0; i < chain.length; i++) {

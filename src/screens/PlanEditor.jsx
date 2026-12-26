@@ -37,7 +37,8 @@ import {
     genId, dist, snapToGrid, snapOrtho, findNearbyNode,
     applyWallLength, scaleAllWalls, snapToWall, splitWallAtPoint, bboxOfPlan,
     wallSegments, applySegmentLength, applyOpeningWidth, roomFaces, ceilingHeight, openingV,
-    applyOpeningVertical, applyCeilingHeight,
+    applyOpeningVertical, applyCeilingHeight, wallFrame, projectItemOnWall,
+    planElevationFaces, placeItemOnWallFrame, elevationMeasureSteps,
     columnTargetAt, columnSizeFromDrag, insertCornerColumn, insertWallColumn, resolveColumnTarget,
     columnParts, resizeColumn, removeColumn, COLUMN_DEFAULT,
     computeNodeLabels, snapNodeDrag, straightenWall, wallInnerSpan,
@@ -134,7 +135,8 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         } catch { return 0; }
     });
     const [dimLevel, setDimLevel] = useState(2); // 0=Ẩn, 1=Tường, 2=Chia đoạn cửa, 3=Phủ bì ngoài
-    const [seqState, setSeqState] = useState(null); // { wallIds, index } khi Đo lần lượt
+    const [seqState, setSeqState] = useState(null); // { wallIds, index } khi Đo lần lượt Mặt bằng
+    const [elevSeqState, setElevSeqState] = useState(null); // { wallId, steps, index } khi Đo lần lượt Mặt đứng
     const [continuousMode, setContinuousMode] = useState(false);
     const [continuousKind, setContinuousKind] = useState(null);
     const [laserState, setLaserState] = useState({ status: 'disconnected', lastReading: null });
@@ -467,6 +469,9 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         setNumpad({
             title: 'Cạnh tường (lọt lòng)',
             initial: curLen,
+            compactOnLaser: true,
+            autoSubmitOnLaser: true,
+            onOpenLaserModal: () => setShowLaserModal(true),
             hint: hasOtherUnlocked
                 ? 'Nhập 1 cạnh (tính từ góc trong): giữ nguyên rộng cửa, tự dồn sang cạnh còn lại'
                 : 'Đã khoá cạnh kia: tự dồn lại kích thước cửa để khớp tổng tường',
@@ -474,6 +479,27 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                 const p = docRef.current.plan;
                 const targetSegCenter = Math.max(10, Math.round(val + edgeTrim));
                 const { plan: next, warning } = applySegmentLength(p, wallId, segIdx, targetSegCenter);
+                if (next !== p) commit(recomputeRooms(next), undefined);
+                if (warning) toast(warning, 'err');
+            },
+        });
+    };
+
+    const openOpeningWidthNumPad = (wallId, opId, curW) => {
+        const plan = docRef.current.plan;
+        const wall = plan.walls.find(w => w.id === wallId);
+        const op = (wall?.openings || []).find(o => o.id === opId);
+        const initialVal = Math.round(op?.width ?? curW ?? 900);
+        setNumpad({
+            title: `Chiều rộng ${op?.type === 'door' ? 'cửa đi' : 'cửa sổ'}`,
+            initial: initialVal,
+            measured: true,
+            autoSubmitOnLaser: true,
+            onOpenLaserModal: () => setShowLaserModal(true),
+            hint: 'Tổng tường giữ nguyên — đoạn tường kề tự bù',
+            onOK: (val) => {
+                const p = docRef.current.plan;
+                const { plan: next, warning } = applyOpeningWidth(p, wallId, opId, val);
                 if (next !== p) commit(recomputeRooms(next), undefined);
                 if (warning) toast(warning, 'err');
             },
@@ -771,44 +797,104 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         },
     });
 
-    // ===== Mặt đứng (khai triển tường) =====
-    const openCeilingNumPad = (roomId) => {
-        const plan = docRef.current.plan;
-        const room = (plan.rooms || []).find(r => r.id === roomId);
-        if (!room) return;
-        const cur = ceilingHeight(room, docRef.current.settings);
+    // ===== Mặt đứng (khai triển tường & đo khảo sát mặt đứng) =====
+    const elevRoom = () => (docRef.current.plan.rooms || []).find(r => r.id === elev?.roomId);
+    const elevH = () => ceilingHeight(elevRoom(), docRef.current.settings);
+
+    const applyElevationWallLen = (wallId, val) => {
+        const p = docRef.current.plan;
+        const liveWall = p.walls.find(w => w.id === wallId);
+        const liveSpan = liveWall ? wallInnerSpan(p, liveWall) : { trimA: 0, trimB: 0 };
+        const targetCenter = Math.max(80, Math.round(val + liveSpan.trimA + liveSpan.trimB));
+        let nextPlan;
+        if (!p.calibrated) {
+            nextPlan = recomputeRooms(scaleAllWalls(p, wallId, targetCenter).plan);
+            toast('Đã hiệu chỉnh tỉ lệ toàn mặt bằng (lọt lòng)', 'ok');
+        } else {
+            const r = applyWallLength(p, wallId, targetCenter);
+            nextPlan = recomputeRooms(r.plan);
+            if (r.warning) toast(r.warning);
+        }
+        commit(nextPlan, undefined);
+        return nextPlan;
+    };
+
+    const openElevationWallLenNumPad = (wallId) => {
+        const p = docRef.current.plan;
+        const wall = p.walls.find(w => w.id === wallId);
+        if (!wall) return;
+        const span = wallInnerSpan(p, wall);
+        const curInner = Math.max(1, Math.round(span.innerLen));
         setNumpad({
-            title: `Chiều cao thông thủy${room.name ? ` — ${room.name}` : ''}`,
-            initial: Math.round(cur),
-            hint: 'Đo một lần, áp cho cả 4 mặt của phòng & góc 3D',
-            onOK: (val) => {
-                const p = docRef.current.plan;
-                const { plan: next, warning } = applyCeilingHeight(p, roomId, val, docRef.current.settings);
-                if (next !== p) commit(next, undefined);
-                if (warning) toast(warning, 'err');
-            },
+            title: 'Chiều dài mặt tường (lọt lòng)',
+            initial: curInner,
+            measured: !!wall.edited,
+            autoSubmitOnLaser: true,
+            onOpenLaserModal: () => setShowLaserModal(true),
+            hint: !p.calibrated
+                ? 'Lần nhập đầu tiên: toàn bộ mặt bằng sẽ scale theo tỉ lệ này'
+                : 'Đo lọt lòng từ góc trái sang góc phải mặt tường',
+            onOK: (val) => applyElevationWallLen(wallId, val),
         });
     };
 
-    const openElevation = (room) => {
-        const plan = docRef.current.plan;
-        if (!plan.calibrated) {
-            toast('Nhập số đo laser cho một tường trước để có tỉ lệ thật', 'err');
-            return;
+    const applyCeilingValue = (roomId, val) => {
+        const p = docRef.current.plan;
+        if (roomId) {
+            const { plan: next, warning } = applyCeilingHeight(p, roomId, val, docRef.current.settings);
+            if (next !== p) commit(next, undefined);
+            if (warning) { toast(warning, 'err'); return false; }
+            return true;
         }
+        // Tường mở chưa khép thành phòng -> cập nhật chiều cao trần chung của bản vẽ
+        onChange({ ...docRef.current, settings: { ...docRef.current.settings, ceilingH: Math.round(val) }, updatedAt: Date.now() });
+        return true;
+    };
+
+    const openCeilingNumPad = (roomId) => {
+        const plan = docRef.current.plan;
+        const room = roomId ? (plan.rooms || []).find(r => r.id === roomId) : null;
+        const cur = ceilingHeight(room, docRef.current.settings);
+        setNumpad({
+            title: `Chiều cao thông thủy${room?.name ? ` — ${room.name}` : ''}`,
+            initial: Math.round(cur),
+            measured: room ? Number.isFinite(room.h) : Number.isFinite(docRef.current.settings?.ceilingH),
+            autoSubmitOnLaser: true,
+            onOpenLaserModal: () => setShowLaserModal(true),
+            hint: room ? 'Đo một lần, áp cho cả 4 mặt của phòng & góc 3D' : 'Áp dụng chiều cao trần cho các mặt tường đang đo',
+            onOK: (val) => applyCeilingValue(roomId, val),
+        });
+    };
+
+    const openElevation = (room, focusWallId = null) => {
+        const plan = docRef.current.plan;
         const faces = roomFaces(plan, room);
         if (!faces.length) { toast('Phòng chưa khép kín — chưa dựng được mặt đứng', 'err'); return; }
         setSel(null);
-        setElev({ roomId: room.id, faces, wallId: faces[0].wallId });
+        setElevSeqState(null);
+        setElev({ roomId: room.id, faces, wallId: focusWallId && faces.some(f => f.wallId === focusWallId) ? focusWallId : faces[0].wallId });
         const ids = new Set(faces.map(f => f.wallId));
         if (plan.walls.some(w => ids.has(w.id) && !w.elev)) {
             commit({ ...plan, walls: plan.walls.map(w => ids.has(w.id) ? { ...w, elev: true } : w) }, undefined);
         }
-        if (!Number.isFinite(room.h)) openCeilingNumPad(room.id);
     };
 
-    const elevRoom = () => (docRef.current.plan.rooms || []).find(r => r.id === elev?.roomId);
-    const elevH = () => ceilingHeight(elevRoom(), docRef.current.settings);
+    const openElevationForWall = (wallId = null) => {
+        const plan = docRef.current.plan;
+        const resolved = planElevationFaces(plan, wallId);
+        if (!resolved || !resolved.faces.length) {
+            toast('Chưa có bức tường nào để dựng mặt đứng', 'err');
+            return;
+        }
+        setSel(null);
+        setSeqState(null);
+        setElevSeqState(null);
+        setElev(resolved);
+        const ids = new Set(resolved.faces.map(f => f.wallId));
+        if (plan.walls.some(w => ids.has(w.id) && !w.elev)) {
+            commit({ ...plan, walls: plan.walls.map(w => ids.has(w.id) ? { ...w, elev: true } : w) }, undefined);
+        }
+    };
 
     const openVerticalNumPad = (opId, part, value) => {
         const el = elev;
@@ -821,14 +907,17 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
         const TITLES = {
             sill: 'Cao độ bệ cửa (từ sàn)',
             op: 'Chiều cao ô cửa',
-            head: 'Từ đỉnh cửa lên trần',
-            top: 'Cốt đỉnh cửa (từ sàn)',
+            head: 'Lanh tô (đỉnh cửa lên trần)',
+            top: 'Cốt đỉnh cửa (▽ từ sàn)',
         };
         const CUR = { sill: v.sill, op: v.h, head: elevH() - v.top, top: v.top };
         setNumpad({
             title: TITLES[part] || 'Cao độ',
             initial: Math.round(value ?? CUR[part] ?? 0),
-            allowZero: part === 'sill',
+            measured: !v.assumed,
+            allowZero: part === 'sill' || part === 'head',
+            autoSubmitOnLaser: true,
+            onOpenLaserModal: () => setShowLaserModal(true),
             hint: part === 'sill'
                 ? 'Chiều cao trần giữ nguyên — phần trên cửa tự bù'
                 : 'Chiều cao trần giữ nguyên',
@@ -840,6 +929,168 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                 if (warning) toast(warning, 'err');
             },
         });
+    };
+
+    const applyElevItemDimValue = (wallId, furnId, dimKey, val) => {
+        const d = docRef.current;
+        const plan = d.plan;
+        const room = elev?.roomId ? (plan.rooms || []).find(r => r.id === elev.roomId) : null;
+        const frame = wallFrame(plan, wallId, room);
+        const item = (d.furniture || []).find(f => f.id === furnId);
+        if (!frame || !item) return;
+        const cat = catalogItem(item.kind);
+        const iw = item.w || cat?.w || 600;
+        const idDepth = item.d || cat?.d || 600;
+        const ih = item.h ?? cat?.h ?? 800;
+        const iz = resolveZ(item, cat, ceilingHeight(room, d.settings));
+        const pr = projectItemOnWall(frame, item, { w: iw, d: idDepth });
+        const curLeft = pr ? Math.min(pr.u0, pr.u1) : Math.max(0, (frame.len - iw) / 2);
+        const wallGap = pr ? Math.max(0, pr.gap) : 0;
+
+        let nextW = iw;
+        let nextH = ih;
+        let nextZ = iz;
+        let nextLeft = curLeft;
+        if (dimKey === 'z') nextZ = Math.max(0, Math.round(val));
+        else if (dimKey === 'h') nextH = Math.max(20, Math.round(val));
+        else if (dimKey === 'w') nextW = Math.max(20, Math.round(val));
+        else if (dimKey === 'left') nextLeft = Math.max(0, Math.round(val));
+        else if (dimKey === 'right') nextLeft = Math.max(0, Math.round(frame.len - val - iw));
+
+        const placed = placeItemOnWallFrame(frame, { w: nextW, d: idDepth }, nextLeft, nextZ, { wallGap });
+        if (!placed) return;
+        const upd = { ...item, ...placed, w: nextW, d: idDepth, h: nextH };
+        commit(undefined, undefined, (d.furniture || []).map(f => f.id === furnId ? upd : f));
+    };
+
+    const openElevItemDimNumPad = (wallId, furnId, dimKey) => {
+        const d = docRef.current;
+        const plan = d.plan;
+        const room = elev?.roomId ? (plan.rooms || []).find(r => r.id === elev.roomId) : null;
+        const frame = wallFrame(plan, wallId, room);
+        const item = (d.furniture || []).find(f => f.id === furnId);
+        if (!frame || !item) return;
+        const cat = catalogItem(item.kind);
+        const iw = item.w || cat?.w || 600;
+        const idDepth = item.d || cat?.d || 600;
+        const ih = item.h ?? cat?.h ?? 800;
+        const iz = resolveZ(item, cat, ceilingHeight(room, d.settings));
+        const pr = projectItemOnWall(frame, item, { w: iw, d: idDepth });
+        const curLeft = pr ? Math.round(Math.min(pr.u0, pr.u1)) : 0;
+        const curRight = pr ? Math.round(Math.max(0, frame.len - Math.max(pr.u0, pr.u1))) : 0;
+        const TITLES = {
+            z: `${cat?.name || 'Thiết bị'} · Cao độ sàn (+Z)`,
+            left: `${cat?.name || 'Thiết bị'} · Cách mép trái`,
+            right: `${cat?.name || 'Thiết bị'} · Cách mép phải`,
+            h: `${cat?.name || 'Thiết bị'} · Chiều cao (H)`,
+            w: `${cat?.name || 'Thiết bị'} · Chiều rộng (W)`,
+        };
+        const CUR = { z: iz, left: curLeft, right: curRight, h: ih, w: iw };
+        setNumpad({
+            title: TITLES[dimKey] || 'Kích thước',
+            initial: Math.round(CUR[dimKey] ?? 0),
+            measured: true,
+            allowZero: dimKey === 'z' || dimKey === 'left' || dimKey === 'right',
+            autoSubmitOnLaser: true,
+            onOpenLaserModal: () => setShowLaserModal(true),
+            onOK: (val) => applyElevItemDimValue(wallId, furnId, dimKey, val),
+        });
+    };
+
+    const placeElevItemOnWall = (frame, kind, uLeftView, zBottom) => {
+        if (!frame) return null;
+        const { w, d, h } = defaultSize(kind, docRef.current.settings);
+        const placed = placeItemOnWallFrame(frame, { w, d }, uLeftView, zBottom, { wallGap: 0 });
+        if (!placed) return null;
+        const item = { id: genId('f'), kind, ...placed, w, d, h };
+        commit(undefined, undefined, [...furnList(), item]);
+        const cat = catalogItem(kind);
+        toast(`Đã đặt ${cat?.name || kind} (+Z ${item.z}mm) · đồng bộ mặt bằng & 3D`, 'ok');
+        return item.id;
+    };
+
+    const openElevSeqAtIndex = (wallId, steps, nextIdx) => {
+        if (!steps?.length) {
+            setElevSeqState(null);
+            setNumpad(null);
+            toast('Mặt tường này chưa có kích thước cần đo', 'err');
+            return;
+        }
+        const safeIdx = nextIdx < 0 ? steps.length - 1 : nextIdx;
+        if (safeIdx >= steps.length) {
+            setElevSeqState(null);
+            setNumpad(null);
+            toast('Đã hoàn thành đo lần lượt mặt đứng!', 'ok');
+            return;
+        }
+        const step = steps[safeIdx];
+        setElevSeqState({ wallId, steps, index: safeIdx });
+        const faceObj = elev?.faces?.find(f => f.wallId === wallId);
+        const faceName = faceObj ? `Mặt ${faceObj.label}` : 'Mặt đứng';
+        setNumpad({
+            title: step.title,
+            initial: step.cur,
+            measured: !!step.measured,
+            allowZero: !!step.allowZero,
+            autoSubmitOnLaser: true,
+            keepOpenOnSeq: true,
+            onOpenLaserModal: () => setShowLaserModal(true),
+            hint: `Đo mặt đứng ${faceName} · bắn Laser hoặc nhập số để nhảy bước kế tiếp`,
+            seqInfo: {
+                index: safeIdx,
+                total: steps.length,
+                wallName: `${faceName} · ${step.shortLabel}`,
+                onPrev: () => openElevSeqAtIndex(wallId, steps, safeIdx - 1),
+                onSkip: () => openElevSeqAtIndex(wallId, steps, safeIdx + 1),
+            },
+            onOK: (val, meta) => {
+                if (step.kind === 'ceiling') {
+                    applyCeilingValue(elev?.roomId || null, val);
+                } else if (step.kind === 'wall_len') {
+                    applyElevationWallLen(wallId, val);
+                } else if (step.kind === 'elev_seg') {
+                    const p = docRef.current.plan;
+                    const { plan: next, warning } = applySegmentLength(p, wallId, step.segIdx, Math.max(10, Math.round(val)));
+                    if (next !== p) commit(recomputeRooms(next), undefined);
+                    if (warning) toast(warning, 'err');
+                } else if (step.kind === 'op_v') {
+                    const p = docRef.current.plan;
+                    const { plan: next, warning } = applyOpeningVertical(p, wallId, step.opId, step.part, val, elevH(), docRef.current.settings);
+                    if (next !== p) commit(next, undefined);
+                    if (warning) toast(warning, 'err');
+                } else if (step.kind === 'op_w') {
+                    const p = docRef.current.plan;
+                    const { plan: next, warning } = applyOpeningWidth(p, wallId, step.opId, val);
+                    if (next !== p) commit(recomputeRooms(next), undefined);
+                    if (warning) toast(warning, 'err');
+                } else if (step.kind === 'furn_z') {
+                    applyElevItemDimValue(wallId, step.furnId, 'z', val);
+                } else if (step.kind === 'furn_left') {
+                    applyElevItemDimValue(wallId, step.furnId, 'left', val);
+                }
+                if (meta?.fromLaser) toast(`${step.shortLabel}: ${val} mm`, 'ok');
+                const dNow = docRef.current;
+                const nextRoom = elev?.roomId ? (dNow.plan.rooms || []).find(r => r.id === elev.roomId) : null;
+                const nextFrame = wallFrame(dNow.plan, wallId, nextRoom);
+                const fresh = nextFrame
+                    ? elevationMeasureSteps(nextFrame, nextRoom, dNow.furniture || [], dNow.settings || {}, catalogItem)
+                    : [];
+                const freshById = new Map(fresh.map(s => [s.id, s]));
+                const refreshedSteps = steps.map(s => freshById.has(s.id)
+                    ? { ...s, cur: freshById.get(s.id).cur, measured: freshById.get(s.id).measured }
+                    : s);
+                openElevSeqAtIndex(wallId, refreshedSteps, safeIdx + 1);
+            },
+        });
+    };
+
+    const startElevSeqMeasure = (wallId) => {
+        const d = docRef.current;
+        const room = elev?.roomId ? (d.plan.rooms || []).find(r => r.id === elev.roomId) : null;
+        const frame = wallFrame(d.plan, wallId, room);
+        if (!frame) return;
+        const steps = elevationMeasureSteps(frame, room, d.furniture || [], d.settings || {}, catalogItem);
+        openElevSeqAtIndex(wallId, steps, 0);
     };
 
     // ===== Template phòng =====
@@ -1257,11 +1508,19 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
             {elev && (
                 <ElevationView
                     doc={doc} elev={elev}
-                    onClose={() => setElev(null)}
-                    onPick={(wallId) => setElev(e => ({ ...e, wallId }))}
+                    activeStepId={elevSeqState ? elevSeqState.steps[elevSeqState.index]?.id : null}
+                    hasNumpadOpen={!!numpad}
+                    onClose={() => { setElev(null); setElevSeqState(null); setNumpad(null); }}
+                    onPick={(wallId) => { setElevSeqState(null); setNumpad(null); setElev(e => ({ ...e, wallId })); }}
                     onSegmentTap={openSegmentNumPad}
+                    onOpeningWidthTap={openOpeningWidthNumPad}
+                    onWallLenTap={openElevationWallLenNumPad}
                     onVerticalTap={openVerticalNumPad}
                     onCeilingTap={() => openCeilingNumPad(elev.roomId)}
+                    onItemDimTap={openElevItemDimNumPad}
+                    onPlaceElevItem={placeElevItemOnWall}
+                    onRemoveItem={removeFurniture}
+                    onStartElevSeq={startElevSeqMeasure}
                 />
             )}
 
@@ -1297,6 +1556,11 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                     )}
                     {mode === 'select' && !continuousKind && (
                         <>
+                            {doc.plan.walls.length > 0 && (
+                                <button className="banner-btn" onClick={() => openElevationForWall(sel?.kind === 'wall' ? sel.id : null)} title="Khảo sát & đo kích thước Mặt đứng (trần, cửa, điện nước)">
+                                    <Frame size={13} /> Mặt đứng
+                                </button>
+                            )}
                             {has3DContent && (
                                 <button className="banner-btn solid-emerald" onClick={() => setRoom3dTarget('all')}>
                                     <Box size={14} /> 3D Phòng
@@ -1423,6 +1687,10 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                         <div className="float-bar">
                             <button className="fb-btn" style={{ color: 'var(--blue)' }} onClick={() => openWallNumPad(sel.id)}>
                                 <Ruler size={16} /> Sửa KT
+                            </button>
+                            <div className="fb-sep" />
+                            <button className="fb-btn" style={{ color: 'var(--violet)' }} onClick={() => openElevationForWall(sel.id)}>
+                                <Frame size={16} /> Mặt đứng
                             </button>
                             {isCrooked && (
                                 <>
@@ -1664,7 +1932,7 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
             </div>
 
             {/* ===== Sheets ===== */}
-            <NumPad cfg={numpad} onClose={() => { setNumpad(null); setSeqState(null); }} />
+            <NumPad cfg={numpad} onClose={() => { setNumpad(null); setSeqState(null); setElevSeqState(null); }} />
             <TextSheet cfg={textSheet} onClose={() => setTextSheet(null)} />
             <ChecklistSheet cfg={checklistSheet} onClose={() => setChecklistSheet(null)} />
             <Confirm cfg={confirm} onClose={() => setConfirm(null)} />
@@ -1747,6 +2015,15 @@ export default function PlanEditor({ doc, projectName = '', onChange, onBack, on
                             <div className="sub">
                                 {(doc.plan.walls || []).filter(w => !w.column && w.edited).length}/{(doc.plan.walls || []).filter(w => !w.column).length} tường đã nhập số đo lọt lòng
                             </div>
+                        </div>
+                    </button>
+                )}
+                {doc.plan.walls.length > 0 && (
+                    <button className="sheet-row" onClick={() => { setShowToolsSheet(false); openElevationForWall(sel?.kind === 'wall' ? sel.id : null); }}>
+                        <Frame size={19} style={{ color: 'var(--violet)' }} />
+                        <div style={{ flex: 1 }}>
+                            Khảo sát &amp; Đo Mặt đứng
+                            <div className="sub">Đo trần, cửa, đoạn tường &amp; chấm điểm ổ điện / ống nước trực tiếp</div>
                         </div>
                     </button>
                 )}

@@ -28,6 +28,11 @@ import {
     snapNodeDrag,
     straightenWall,
     wallOutwardNormal,
+    wallFrame,
+    projectItemOnWall,
+    planElevationFaces,
+    placeItemOnWallFrame,
+    elevationMeasureSteps,
     dist,
 } from '../src/lib/geometry.js';
 import { recomputeRooms, buildAutoCeilingLights, newPlanDoc } from '../src/lib/planModel.js';
@@ -459,6 +464,70 @@ test('FNIRSI IR40 / RangeFinder Granwin BLE: giai ma goi TLV don, ghep chunk >20
     assert.equal(parseLaserClipboardText('3.452m'), 3452);
     assert.equal(parseLaserClipboardText('2,73 m'), 2730);
     assert.equal(parseLaserClipboardText('4206 mm'), 4206);
+});
+
+test('planElevationFaces ho tro ca phong khep kin lan tuong chu L chua khep', () => {
+    const rect = makeRectPlan();
+    const resClosed = planElevationFaces(rect, 'w2');
+    assert.equal(resClosed.roomId, rect.rooms[0].id);
+    assert.equal(resClosed.wallId, 'w2');
+    assert.equal(resClosed.faces.length, 4);
+
+    // Tuong chu L chua khep phong
+    const openL = {
+        nodes: [
+            { id: 'a', x: 0, y: 0 },
+            { id: 'b', x: 3200, y: 0 },
+            { id: 'c', x: 3200, y: 2400 },
+        ],
+        walls: [
+            { id: 'wa', a: 'a', b: 'b', thickness: 110, openings: [] },
+            { id: 'wb', a: 'b', b: 'c', thickness: 110, openings: [] },
+        ],
+        rooms: [],
+    };
+    const resOpen = planElevationFaces(openL, 'wb');
+    assert.equal(resOpen.roomId, null);
+    assert.equal(resOpen.wallId, 'wb');
+    assert.equal(resOpen.faces.length, 2);
+});
+
+test('placeItemOnWallFrame quy doi chinh xac 2 chieu Mat dung <-> Mat bang o ca hai phia side (+1/-1)', () => {
+    const base = makeRectPlan();
+    const room = base.rooms[0];
+    // w1 (top, side=+1) & w3 (bottom, side=-1)
+    for (const wid of ['w1', 'w2', 'w3', 'w4']) {
+        const frame = wallFrame(base, wid, room);
+        assert.ok(frame);
+        const itemSize = { w: 120, d: 40, h: 120 };
+        const desiredLeft = 750;
+        const desiredZ = 1150;
+        const placed = placeItemOnWallFrame(frame, itemSize, desiredLeft, desiredZ);
+        assert.ok(placed);
+        const proj = projectItemOnWall(frame, { ...itemSize, ...placed }, itemSize);
+        assert.ok(proj, `expected projection on ${wid}`);
+        assert.equal(proj.touching, true, `expected flush touch on ${wid}`);
+        const gotLeft = Math.min(proj.u0, proj.u1);
+        assert.ok(Math.abs(gotLeft - desiredLeft) <= 2, `${wid} left got ${gotLeft}, want ${desiredLeft}`);
+        assert.equal(placed.z, desiredZ);
+    }
+});
+
+test('elevationMeasureSteps tao du chuoi do tran, cua va thiet bi theo thu tu trai -> phai', () => {
+    const base = makeRectPlan();
+    base.walls[0].openings = [{ id: 'op_win', type: 'window', t: 0.5, width: 1200, sill: 900, h: 1400 }];
+    const room = base.rooms[0];
+    const frame = wallFrame(base, 'w1', room);
+    const sockPlaced = placeItemOnWallFrame(frame, { w: 86, d: 30 }, 300, 400);
+    const furn = [{ id: 'fs1', kind: 'socket', ...sockPlaced, w: 86, d: 30, h: 86 }];
+    const steps = elevationMeasureSteps(frame, room, furn, { ceilingH: 3000 }, catalogItem);
+    const kinds = steps.map(s => s.kind);
+    assert.equal(steps[0].kind, 'ceiling');
+    assert.ok(kinds.includes('elev_seg'));
+    assert.ok(kinds.includes('op_v'));
+    assert.ok(kinds.includes('op_w'));
+    assert.ok(kinds.includes('furn_z'));
+    assert.ok(kinds.includes('furn_left'));
 });
 
 console.log(`\n===== FIELD SURVEY PRO TEST: ${passed} pass, 0 fail =====`);

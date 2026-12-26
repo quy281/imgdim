@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
-    Delete, Bluetooth, ChevronLeft, SkipForward, Keyboard, ChevronDown, X, ClipboardPaste, Check,
+    Delete, Bluetooth, ChevronLeft, SkipForward, Keyboard, Minimize2, Maximize2, X, ClipboardPaste, Check,
 } from 'lucide-react';
 import Sheet from './Sheet';
 import { toast } from './Toast';
@@ -14,18 +14,19 @@ import {
 } from '../lib/bluetoothLaser';
 
 /**
- * Bàn phím số & Thanh đo Laser gọn nhẹ ở đáy màn hình:
- *  - Khi đã kết nối Laser hoặc ở chế độ Đo lần lượt gọn: chỉ hiện ô số nhỏ ở đáy, KHÔNG che mặt bằng phía trên
- *  - Nhận phát bắn laser: tự lưu lọt lòng, chuyển ngay sang tường tiếp theo, bấm `‹ Đo lại` để quay về đo lại
- *  - Có nút ⌨ để bung bàn phím số đầy đủ bất kỳ lúc nào, hoặc Dán nhanh từ clipboard (hỗ trợ iOS)
+ * Ô kích thước gọn nhẹ & Bàn phím số mở rộng để điền tay:
+ *  - Mặc định khi đo khảo sát: chỉ hiện ô KT gọn ở đáy màn hình, tối ưu không gian nhìn Mặt bằng / Mặt đứng
+ *  - Có nút `Mở rộng` (Điền tay) để bung bàn phím số lớn khi cần, và nút `Thu gọn` để thu lại
+ *  - Hỗ trợ nhận phát bắn Thước Laser Bluetooth (tự điền & nhảy tiếp trong Đo lần lượt) + dán clipboard (iOS)
  */
 export default function NumPad({ cfg, onClose }) {
     const [val, setVal] = useState('');
     const [laser, setLaser] = useState({ status: 'disconnected', lastReading: null, deviceName: '' });
     const [buffered, setBuffered] = useState(null);
     const [forceFullKeypad, setForceFullKeypad] = useState(false);
-    const [manualCompact, setManualCompact] = useState(false);
     const seenReadingIdRef = useRef(null);
+    const wasOpenRef = useRef(false);
+    const wasSeqRef = useRef(false);
     const cfgRef = useRef(cfg);
     cfgRef.current = cfg;
 
@@ -35,13 +36,18 @@ export default function NumPad({ cfg, onClose }) {
         setVal('');
         if (!cfg) {
             setForceFullKeypad(false);
-            setManualCompact(false);
+            wasOpenRef.current = false;
+            wasSeqRef.current = false;
             return;
         }
-        // Khi đổi sang tường tiếp theo trong lúc đang nối Laser -> ưu tiên giữ thanh gọn để nhìn bản vẽ
-        if (isLaserReady) {
-            setForceFullKeypad(false);
+        const isSeq = !!cfg.seqInfo;
+        // Giữ trạng thái mở/thu gọn trong suốt một lượt Đo tuần tự; mở phiên mới thì mặc định thu gọn
+        if (!wasOpenRef.current || (!isSeq && !wasSeqRef.current)) {
+            setForceFullKeypad(cfg.compact === false);
         }
+        wasOpenRef.current = true;
+        wasSeqRef.current = isSeq;
+
         const b = getBufferedLaserReading();
         setBuffered(b);
         seenReadingIdRef.current = b?.id || null;
@@ -55,7 +61,6 @@ export default function NumPad({ cfg, onClose }) {
             if (!c || c.disableLaser) return;
             const r = st.lastReading;
             if (!r || r.id === seenReadingIdRef.current) return;
-            // Reading mới xuất hiện trong lúc NumPad/Dock đang mở
             if (Date.now() - r.ts <= 5000) {
                 seenReadingIdRef.current = r.id;
                 setVal(String(r.mm));
@@ -131,50 +136,64 @@ export default function NumPad({ cfg, onClose }) {
     };
 
     const seq = cfg.seqInfo;
-    const supportsDock = !!(seq || cfg.compactOnLaser);
-    const useCompactDock = supportsDock && !forceFullKeypad && (isLaserReady || manualCompact || cfg.defaultCompact);
+    const allowCompact = cfg.compact !== false;
+    const useCompactDock = allowCompact && !forceFullKeypad;
 
-    // ===== Chế độ Dock nhỏ gọn dưới đáy (không che mặt bằng khi đo Laser) =====
+    const statusCls = laser.status === 'connected' ? 'on' : laser.status === 'reconnecting' ? 'warn' : '';
+    const statusLabel = laser.status === 'connected'
+        ? (laser.brand || 'Laser BẬT')
+        : laser.status === 'reconnecting'
+            ? 'Đang nối…'
+            : 'Laser';
+
+    // ===== 1. Ô KT siêu gọn dưới đáy (mặc định tối ưu diện tích hiển thị khi đo) =====
     if (useCompactDock) {
-        const statusCls = laser.status === 'connected' ? 'on' : laser.status === 'reconnecting' ? 'warn' : '';
-        const statusLabel = laser.status === 'connected'
-            ? (laser.brand || 'Laser BẬT')
-            : laser.status === 'reconnecting'
-                ? 'Đang nối lại…'
-                : 'Kết nối Laser';
-
         return (
             <div className="laser-dock-wrap" data-testid="laser-compact-dock">
                 <div className="laser-dock">
                     <div className="laser-dock-top">
-                        <span className="laser-dock-badge">
-                            {seq ? `Đo ${seq.index + 1}/${seq.total} · ${seq.wallName}` : cfg.title}
+                        <span className={`laser-dock-badge${seq ? ' is-seq' : ''}`} title={cfg.title}>
+                            {seq ? `${seq.index + 1}/${seq.total} · ${seq.wallName}` : cfg.title}
                         </span>
                         {cfg.initial != null && (
                             <span className="laser-dock-cur">
-                                {cfg.measured ? `${cfg.initial} ${unit}` : `≈${cfg.initial} ${unit}`}
+                                {cfg.measured ? `${cfg.initial}` : `≈${cfg.initial}`} {unit}
                             </span>
                         )}
-                        <button type="button" className={`laser-dock-status ${statusCls}`} onClick={handleQuickConnect}>
-                            <Bluetooth size={12} /> {statusLabel}
+                        <button
+                            type="button"
+                            className={`laser-dock-status ${statusCls}`}
+                            onClick={handleQuickConnect}
+                            title="Trạng thái & Kết nối Thước Laser Bluetooth"
+                        >
+                            <Bluetooth size={11} />
+                            <span>{statusLabel}</span>
                         </button>
                         <button
                             type="button"
-                            className="laser-dock-icon"
-                            title="Mở bàn phím số đầy đủ"
-                            onClick={() => { setForceFullKeypad(true); setManualCompact(false); }}
+                            className="laser-dock-expand"
+                            title="Mở rộng bàn phím số để điền tay"
+                            onClick={() => setForceFullKeypad(true)}
+                            data-testid="kt-dock-expand"
                         >
-                            <Keyboard size={15} />
+                            <Maximize2 size={11} />
+                            <span>Mở rộng</span>
                         </button>
                         <button type="button" className="laser-dock-icon" title="Đóng" onClick={onClose}>
-                            <X size={15} />
+                            <X size={14} />
                         </button>
                     </div>
 
                     <div className="laser-dock-row">
                         {seq && (
-                            <button type="button" className="btn" onClick={seq.onPrev} title="Quay lại tường trước để đo lại">
-                                <ChevronLeft size={16} /> Đo lại
+                            <button
+                                type="button"
+                                className="btn laser-dock-prev"
+                                onClick={seq.onPrev}
+                                title="Quay lại kích thước trước để đo lại"
+                            >
+                                <ChevronLeft size={16} />
+                                <span className="laser-btn-lbl">Đo lại</span>
                             </button>
                         )}
                         <div className="laser-dock-input-wrap">
@@ -183,16 +202,18 @@ export default function NumPad({ cfg, onClose }) {
                                 inputMode={allowDec ? 'decimal' : 'numeric'}
                                 className="laser-dock-input"
                                 value={val}
-                                placeholder={cfg.initial != null ? String(cfg.initial) : 'Bắn laser…'}
+                                placeholder={cfg.initial != null ? String(cfg.initial) : 'Nhập KT…'}
                                 onChange={(e) => {
                                     const cleaned = e.target.value.replace(allowDec ? /[^0-9.,]/g : /[^0-9]/g, '').replace(',', '.');
                                     setVal(cleaned);
                                 }}
                                 onKeyDown={(e) => {
                                     if (e.key === 'Enter' && valid) submit();
+                                    if (e.key === 'Escape') onClose();
                                 }}
+                                data-testid="kt-dock-input"
                             />
-                            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--muted)' }}>{unit}</span>
+                            <span className="laser-dock-unit">{unit}</span>
                             {!cfg.disableLaser && buffered ? (
                                 <button type="button" className="laser-dock-paste" onClick={applyBuffered}>
                                     Điền {buffered.mm}
@@ -204,15 +225,16 @@ export default function NumPad({ cfg, onClose }) {
                             )}
                         </div>
                         {valid ? (
-                            <button type="button" className="btn btn-primary" onClick={() => submit()}>
+                            <button type="button" className="btn btn-primary" onClick={() => submit()} data-testid="kt-dock-submit">
                                 <Check size={15} /> {seq ? 'Tiếp' : 'OK'}
                             </button>
                         ) : seq ? (
-                            <button type="button" className="btn" onClick={seq.onSkip} title="Giữ nguyên và sang tường tiếp theo">
-                                Bỏ qua <SkipForward size={14} />
+                            <button type="button" className="btn" onClick={seq.onSkip} title="Giữ nguyên và sang bước tiếp theo" data-testid="kt-dock-skip">
+                                <span className="laser-btn-lbl">Bỏ qua</span>
+                                <SkipForward size={14} />
                             </button>
                         ) : (
-                            <button type="button" className="btn" onClick={onClose}>Xong</button>
+                            <button type="button" className="btn" onClick={onClose}>Đóng</button>
                         )}
                     </div>
                 </div>
@@ -220,46 +242,47 @@ export default function NumPad({ cfg, onClose }) {
         );
     }
 
-    // ===== Chế độ Bàn phím số đầy đủ (có nút Thu gọn xuống Dock) =====
+    // ===== 2. Bàn phím điền tay mở rộng (kèm nút Thu gọn về ô KT) =====
     return (
         <Sheet open onClose={onClose} title={cfg.title}>
-            {seq && (
-                <div style={{
-                    display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8,
-                    padding: '6px 10px', borderRadius: 8, background: '#fef2f2', border: '1px solid #fecaca',
-                    fontSize: 12, fontWeight: 700, color: '#b91c1c',
-                }}>
-                    <span>Đo lần lượt {seq.index + 1}/{seq.total} · {seq.wallName}</span>
-                    {isLaserReady ? (
-                        <span style={{ marginLeft: 'auto', color: '#15803d', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                            <Bluetooth size={13} /> Bắn laser = tự nhảy
-                        </span>
-                    ) : (
-                        <button
-                            type="button"
-                            onClick={handleQuickConnect}
-                            style={{
-                                marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 3,
-                                padding: '2px 7px', borderRadius: 6, background: '#eff6ff', color: '#1d4ed8', fontSize: 11, fontWeight: 700,
-                            }}
-                        >
-                            <Bluetooth size={12} /> Kết nối Laser
-                        </button>
-                    )}
+            <div className="numpad-expand-bar" data-testid="kt-expanded-sheet">
+                <span className="numpad-expand-meta">
+                    {seq
+                        ? `Đo ${seq.index + 1}/${seq.total} · ${seq.wallName}`
+                        : (cfg.initial != null ? `Hiện tại: ${cfg.measured ? '' : '≈'}${cfg.initial} ${unit}` : 'Nhập kích thước bằng tay')}
+                </span>
+                {isLaserReady ? (
+                    <span style={{ marginLeft: 'auto', color: '#15803d', display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11, fontWeight: 700 }}>
+                        <Bluetooth size={12} /> Laser sẵn sàng
+                    </span>
+                ) : (
                     <button
                         type="button"
-                        onClick={() => { setManualCompact(true); setForceFullKeypad(false); }}
-                        title="Thu gọn thành ô nhỏ dưới đáy để dễ nhìn bản vẽ"
+                        onClick={handleQuickConnect}
                         style={{
-                            display: 'inline-flex', alignItems: 'center', gap: 2,
-                            padding: '2px 7px', borderRadius: 6, background: '#ffffff', color: '#334155', fontSize: 11, fontWeight: 700,
-                            border: '1px solid #cbd5e1',
+                            marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 3,
+                            padding: '3px 8px', borderRadius: 7, background: '#eff6ff', color: '#1d4ed8', fontSize: 11, fontWeight: 700,
                         }}
                     >
-                        <ChevronDown size={13} /> Thu gọn
+                        <Bluetooth size={12} /> Kết nối Laser
                     </button>
-                </div>
-            )}
+                )}
+                {allowCompact && (
+                    <button
+                        type="button"
+                        onClick={() => setForceFullKeypad(false)}
+                        title="Thu gọn thành ô KT nhỏ dưới đáy để dễ nhìn bản vẽ"
+                        data-testid="kt-dock-collapse"
+                        style={{
+                            display: 'inline-flex', alignItems: 'center', gap: 3,
+                            padding: '3px 8px', borderRadius: 7, background: '#ffffff', color: '#334155', fontSize: 11, fontWeight: 700,
+                            border: '1px solid #cbd5e1', cursor: 'pointer',
+                        }}
+                    >
+                        <Minimize2 size={12} /> Thu gọn
+                    </button>
+                )}
+            </div>
 
             {!cfg.disableLaser && buffered && (
                 <button

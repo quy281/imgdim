@@ -248,6 +248,7 @@ export default function CutoutEditor({ doc, projectName = '', onChange, onBack }
             title: sideLabels[side] || 'Khoảng cách',
             sub: `${hole.name} · tấm ${Math.round(cutout.w)}×${Math.round(cutout.h)}mm`,
             initial: currentVal,
+            autoSubmitOnLaser: true,
             onOK: (val) => {
                 const updated = applyCutoutOffset(docRef.current.cutout, hole, side, val, refMode);
                 replaceHole(updated, true);
@@ -265,6 +266,7 @@ export default function CutoutEditor({ doc, projectName = '', onChange, onBack }
         setNumpad({
             title: `${titles[dimKey]} — ${hole.name}`,
             initial: dimKey === 'd' ? hole.w : hole[dimKey],
+            autoSubmitOnLaser: true,
             onOK: (val) => {
                 const updated = applyCutoutSize(docRef.current.cutout, hole, dimKey, val);
                 replaceHole(updated, true);
